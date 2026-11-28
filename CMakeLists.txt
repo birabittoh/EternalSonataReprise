@@ -508,6 +508,7 @@ set(ETERNALSONATA_SOURCES
     src/engine/ps3_item_tables.cpp
     src/engine/ps3_hit_effects.cpp
     src/engine/ps3_maptex.cpp
+    src/engine/ps3_map_gradient.cpp
     src/engine/ps3_models.cpp
     src/engine/ps3_motion.cpp
     src/engine/ps3_natives.cpp
