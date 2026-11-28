@@ -17,13 +17,13 @@ Join the community on [Discord](https://discord.gg/DJe2pXMH7S).
 * **F3**: FPS overlay
 * **F4**: Settings overlay
 * **F5**: Input overlay
-* **Shift**: Fast-Forward
+* **Ctrl**: Fast-Forward
 
 * **WASD**: Walk
 * **Left/Right Click**: Interact/Attack/Guard
 * **Middle Click**: Object
 * **Spacebar**: Special Ability
-* **Ctrl**: Alternative Special Ability (PS3)
+* **Shift**: Run, Alternative Special Ability (PS3)
 * **Alt**: Switch Camera
 
 ## Using a pre-built release

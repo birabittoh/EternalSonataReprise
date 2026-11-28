@@ -416,6 +416,7 @@ set(ETERNALSONATA_SOURCES
     src/engine/eternalsonata_lipsync.cpp
     src/engine/aim_input.cpp
     src/engine/special_attack_input.cpp
+    src/engine/field_run.cpp
     src/engine/battle_timers.cpp
     src/engine/battle_load_wait.cpp
     src/engine/battle_intro_overview.cpp

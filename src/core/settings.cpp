@@ -256,13 +256,13 @@ constexpr std::array kGameDefaults = {
     DefaultValue{"keybind_x", "MMB"},
     DefaultValue{"keybind_y", "Space"},
     DefaultValue{"keybind_left_trigger", "Alt"},
-    DefaultValue{"keybind_right_trigger", "Control"},
+    DefaultValue{"keybind_right_trigger", "Shift"},
     DefaultValue{"keybind_left_shoulder", "WheelUp"},
     DefaultValue{"keybind_right_shoulder", "WheelDown"},
     DefaultValue{"keybind_lstick_press", "T"},
     DefaultValue{"keybind_back", "Backspace"},
     DefaultValue{"keybind_start", "Escape"},
-    // Shift+arrows would collide with the Shift fast forward key.
+    // Ctrl+arrows would collide with the Ctrl fast forward key.
     DefaultValue{"keybind_dpad_up", ""},
     DefaultValue{"keybind_dpad_down", ""},
     DefaultValue{"keybind_dpad_left", ""},
@@ -298,7 +298,7 @@ constexpr std::array kBasicCvarNames = {
     "host_timer_resolution_ms", "vsync", "voice_language", "render_scale",
     "camera_fov_scale", "display_gamma", "render_pixelated_scaling", "render_msaa", "render_fxaa", "render_anisotropy", "render_generated_mips", "aim_invert_x", "aim_invert_y",
     "touch_controls", "touch_function_keys", "touch_scale", "touch_opacity", "touch_hide_delay", "gyro_aim", "gyro_sensitivity", "gyro_invert_x", "gyro_invert_y", "fast_forward_button", "ui_mode_button", "override_button_glyphs", "prompt_device",
-    "fast_forward_max_speed",
+    "fast_forward_max_speed", "run_speed_multiplier",
     "enemy_exp_multiplier", "benched_exp_multiplier", "incapacitated_exp_multiplier",
     "enemy_gold_multiplier", "photo_price_multiplier", "photo_price_algorithm",
     "progression_curves",
@@ -316,6 +316,7 @@ constexpr std::array kBasicCvarNames = {
 constexpr std::array kRewardMultiplierSteps = {0.0, 0.25, 0.5, 0.75, 1.0, 1.5,
                                                2.0, 3.0,  4.0, 5.0,  10.0};
 constexpr std::array kFastForwardSpeedSteps = {0.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0};
+constexpr std::array kRunSpeedSteps = {1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0};
 constexpr std::array kExpShareSteps = {0.0, 0.25, 0.5, 0.75, 1.0};
 constexpr std::array kUiScaleSteps = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0};
 // The last step of each is the cvars' "no limit" value.
@@ -794,6 +795,7 @@ class CuratedSettingsDialog : public rex::ui::ImGuiDialog {
         }
         DrawCvarRow("fast_forward_button");
         DrawMultiplierRow("fast_forward_max_speed", kFastForwardSpeedSteps, true);
+        DrawMultiplierRow("run_speed_multiplier", kRunSpeedSteps);
         DrawUiModeButtonRow();
         ImGui::Separator();
         DrawCvarRow("gyro_aim");
@@ -2046,6 +2048,8 @@ std::span<const double> MultiplierSteps(const char* cvar) {
     return kExpShareSteps;
   if (name == "enemy_hp_multiplier")
     return kHpMultiplierSteps;
+  if (name == "run_speed_multiplier")
+    return kRunSpeedSteps;
   if (name == "enemy_exp_multiplier" || name == "enemy_gold_multiplier" ||
       name == "photo_price_multiplier" || name == "enemy_damage_multiplier")
     return kRewardMultiplierSteps;
