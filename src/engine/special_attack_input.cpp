@@ -200,6 +200,18 @@ REX_EXTERN(__imp__sub_821C5900);
 
 namespace {
 
+bool Rerouted(u32 state) {
+  return BufferRangedSpecial() && (state == 58u || state == kRangedAttackState);
+}
+
+// States in which sub_821C5900 leaves the timer alone. The harmony chain prompt
+// is a Y press in state 17, and it must not redo the choice.
+bool IgnoresSpecialInput(u32 state) {
+  const bool ignored = (state >= 16u && state <= 19u) || state == 30u || state == 31u ||
+                       state == 46u || state == 47u || (state >= 57u && state <= 67u);
+  return ignored && !Rerouted(state);
+}
+
 // The 360 ignores Y in states 57..67; the PS3 (sub_1C3CF0) takes it in 58 and
 // 62 too, so a special can be queued during a ranged attack (the
 // ranged_special_buffer setting). State 8 takes the
@@ -208,8 +220,7 @@ namespace {
 void HandleSpecialInput(PPCContext& ctx, u8* base) {
   const u32 object = ctx.r3.u32;
   const u32 state = REX_LOAD_U32(object + kObjectState);
-  const bool reroute =
-      BufferRangedSpecial() && (state == 58u || state == kRangedAttackState);
+  const bool reroute = Rerouted(state);
   if (reroute)
     REX_STORE_U32(object + kObjectState, kInputState);
   __imp__sub_821C5900(ctx, base);
@@ -255,6 +266,8 @@ REX_HOOK_RAW(sub_821C5900) {
     fired = false;
   } else if (fired) {
     ctx.r4.u64 = 0;
+  } else if (IgnoresSpecialInput(REX_LOAD_U32(object + kObjectState))) {
+    fired = true;
   } else if (timer > 0.0f) {
     const float threshold = Threshold();
     bool second;
