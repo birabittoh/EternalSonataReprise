@@ -17,7 +17,6 @@
 
 #include <imgui.h>
 #include <rex/cvar.h>
-#include <rex/discord_rpc.h>
 #include <rex/input/input_system.h>
 #include <rex/rex_app.h>
 #include <rex/system/flags.h>
@@ -47,6 +46,7 @@
 #if REX_PLATFORM_ANDROID
 #include "android_gpu_driver.h"
 #endif
+#include "discord_social_sdk.h"
 #include "fast_forward_key.h"
 #include "host_menu.h"
 #include "equipment_system.h"
@@ -589,9 +589,8 @@ class EternalsonataApp : public rex::ReXApp {
     eternalsonata::MarkRendererStarted();
 #endif
 
-    // Stop the Discord presence worker and clear the presence on exit. The
-    // SDK only ships the RPC implementation for Windows and GNU Linux.
-#if REX_PLATFORM_WIN32 || REX_PLATFORM_GNU_LINUX
+    // Stop the Discord presence worker and clear the presence on exit.
+#if ES_DISCORD_RPC
     rex::discord_rpc::Stop();
 #endif
 

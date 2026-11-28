@@ -483,6 +483,7 @@ set(ETERNALSONATA_SOURCES
     src/platform/android_gpu_driver.cpp
     src/platform/big_core_affinity.cpp
     src/platform/fast_forward_key.cpp
+    src/platform/discord_social_sdk.cpp
     src/platform/document_picker.cpp
     src/platform/host_menu.cpp
     src/platform/input_overlay.cpp
@@ -605,6 +606,35 @@ if(ANDROID)
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
     target_link_libraries(eternalsonata PRIVATE adrenotools)
     add_dependencies(eternalsonata main_hook file_redirect_hook gsl_alloc_hook hook_impl)
+endif()
+
+# Discord Rich Presence on Android (src/platform/discord_social_sdk.h): the
+# desktop builds use the SDK's IPC client, Android needs Discord's Social SDK.
+# Point ES_DISCORD_SOCIAL_SDK_AAR at its discord_partner_sdk.aar
+# (DiscordSocialSdk-<version>.zip, lib/release/), the same file the Gradle
+# build packages. Empty: no Discord activity on Android.
+set(ES_DISCORD_SOCIAL_SDK_AAR "" CACHE FILEPATH
+    "Discord Social SDK discord_partner_sdk.aar (Android Rich Presence)")
+if(ANDROID AND NOT ES_DISCORD_SOCIAL_SDK_AAR AND EXISTS "${CMAKE_SOURCE_DIR}/android/app/libs/discord_partner_sdk.aar")
+    set(ES_DISCORD_SOCIAL_SDK_AAR "${CMAKE_SOURCE_DIR}/android/app/libs/discord_partner_sdk.aar")
+endif()
+if(ANDROID AND ES_DISCORD_SOCIAL_SDK_AAR)
+    if(NOT EXISTS "${ES_DISCORD_SOCIAL_SDK_AAR}")
+        message(FATAL_ERROR "ES_DISCORD_SOCIAL_SDK_AAR not found: ${ES_DISCORD_SOCIAL_SDK_AAR}")
+    endif()
+    set(_discord_dir "${CMAKE_BINARY_DIR}/discord_social_sdk")
+    set(_discord_abi "${CMAKE_ANDROID_ARCH_ABI}")
+    file(ARCHIVE_EXTRACT INPUT "${ES_DISCORD_SOCIAL_SDK_AAR}"
+         DESTINATION "${_discord_dir}"
+         PATTERNS "prefab/modules/discord_partner_sdk/include/*"
+                  "jni/${_discord_abi}/*")
+    add_library(discord_partner_sdk SHARED IMPORTED)
+    set_target_properties(discord_partner_sdk PROPERTIES
+        IMPORTED_LOCATION "${_discord_dir}/jni/${_discord_abi}/libdiscord_partner_sdk.so"
+        INTERFACE_INCLUDE_DIRECTORIES "${_discord_dir}/prefab/modules/discord_partner_sdk/include")
+    target_link_libraries(eternalsonata PRIVATE discord_partner_sdk)
+    target_compile_definitions(eternalsonata PRIVATE ES_DISCORD_SOCIAL_SDK=1)
+    message(STATUS "eternalsonata: Discord Social SDK from ${ES_DISCORD_SOCIAL_SDK_AAR}")
 endif()
 
 # Release version the self-updater compares GitHub tags against: an explicit

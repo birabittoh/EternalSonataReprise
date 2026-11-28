@@ -5,7 +5,6 @@
 #include <string>
 #include <vector>
 
-#include <rex/discord_rpc.h>
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/mod_plugin.h>
@@ -15,6 +14,7 @@
 
 #include "area_names.generated.h"
 #include "battle_layout.h"
+#include "discord_social_sdk.h"
 #include "cutscene_system.h"
 #include "target.h"
 #include "unison.h"
@@ -26,7 +26,7 @@ namespace {
 
 // Discord Application ID (discord.com/developers/applications, "Eternal
 // Sonata: Reprise").
-#if REX_PLATFORM_WIN32 || REX_PLATFORM_GNU_LINUX
+#if ES_DISCORD_RPC
 constexpr char kDiscordClientId[] = "1420820611953066076";
 #endif
 
@@ -77,12 +77,11 @@ void RoomPresence::Bind(rex::system::KernelState* kernel_state, rex::Runtime* ru
   kernel_state_->user_contexts().SetXLastBytes(
       std::vector<uint8_t>(kXLastXml, kXLastXml + sizeof(kXLastXml) - 1));
 
-  // Discord RPC is only built for Windows and GNU Linux.
-#if REX_PLATFORM_WIN32 || REX_PLATFORM_GNU_LINUX
+#if ES_DISCORD_RPC
   rex::discord_rpc::Presence initial;
+  // No image key: the application has no art assets, and Discord falls back
+  // to its icon only when none is given (the Social SDK shows a blank one).
   initial.details_ = "Playing Eternal Sonata";
-  initial.large_image_key_ = "icon";
-  initial.large_image_text_ = "Eternal Sonata: Reprise";
   rex::discord_rpc::Start(kDiscordClientId, initial);
 #endif
 
@@ -99,7 +98,7 @@ void RoomPresence::Bind(rex::system::KernelState* kernel_state, rex::Runtime* ru
 }
 
 void RoomPresence::Tick() {
-#if !REX_PLATFORM_WIN32 && !REX_PLATFORM_GNU_LINUX
+#if !ES_DISCORD_RPC
   return;
 #endif
 
