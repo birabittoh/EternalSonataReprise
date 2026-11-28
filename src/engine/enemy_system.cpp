@@ -308,6 +308,13 @@ void WriteStat(uint32_t record, uint32_t part, int stat, int32_t value) {
     const int32_t old_hp =
         static_cast<int32_t>(ReadGuest<uint32_t>(part + battle::kEnemyHpCurOffset));
     WriteGuest<uint32_t>(part + battle::kEnemyHpMaxOffset, static_cast<uint32_t>(clamped));
+    // Damage drains the ratio through the cached reciprocal, so it has to
+    // follow the max or the fight lasts exactly as long as before.
+    const float inv = ReadGuestFloat(part + battle::kEnemyHpMaxInvOffset);
+    if (old_max > 0 && clamped > 0 && inv > 0.0f && old_max != clamped) {
+      WriteGuestFloat(part + battle::kEnemyHpMaxInvOffset,
+                      inv * static_cast<float>(old_max) / static_cast<float>(clamped));
+    }
     const int64_t scaled =
         old_max > 0 ? (static_cast<int64_t>(old_hp) * clamped) / old_max : clamped;
     WriteGuest<uint32_t>(part + battle::kEnemyHpCurOffset,

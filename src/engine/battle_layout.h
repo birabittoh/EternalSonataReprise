@@ -126,6 +126,11 @@ inline constexpr uint32_t kEnemyNameIdOffset = 300u;  // i16, 1-based
 inline constexpr uint32_t kEnemyLevelOffset = 302u;   // i16
 inline constexpr uint32_t kEnemyHpCurOffset = 304u;   // i32
 inline constexpr uint32_t kEnemyHpMaxOffset = 308u;   // i32
+// float, 1 / max HP. What actually moves an enemy's HP: sub_821B0A58 (hit),
+// sub_821B0D20 (heal) and sub_821B3EE8 (set) all update the ratio as
+// amount * this, then rebuild current HP as max * ratio. Changing the max
+// without this only rescales the displayed number.
+inline constexpr uint32_t kEnemyHpMaxInvOffset = 16000u;
 
 // The rest of the 168-byte block. Everything below is a
 // displacement off `part`, i.e. inside the same block the four fields above
