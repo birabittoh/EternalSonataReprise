@@ -5,6 +5,7 @@
 #include "force_load_area.h"
 #include "party_arrays.h"
 #include "target.h"
+#include "unison.h"
 #include "generated/eternalsonata_init.h"
 
 #include "settings.h"
@@ -63,6 +64,33 @@ uint32_t CharacterModel(uint8_t* base, int c) {
 
 // dword_8243FC08[c - 1]: character c's 1-based status screen position, 0 when
 // not in the party. The party leader holds position 1.
+// A warp into Unison skips the entrance script that places the party on the
+// room graph, and without a node of the target room its exits resolve to
+// nothing. Leaving through a warp skips the script that clears the flag.
+void ApplyUnisonWarp(uint32_t encoded_area, uint8_t* base) {
+  namespace un = eternalsonata::unison;
+  const bool unison = (encoded_area >> 8) == 0x554E53u;  // "UNS"
+  const uint32_t room = encoded_area & 0xFF;
+  if (!unison || room < 1 || room > 23) {
+    REX_STORE_U8(un::kActive, 0);
+    return;
+  }
+  const uint32_t node = un::kRoomEntryNode[room];
+  const uint32_t floor = node / 1000;
+  REX_STORE_U32(un::kNode, node);
+  REX_STORE_U32(un::kFloor, floor);
+  if (REX_LOAD_U32(un::kDeepestFloor) < floor)
+    REX_STORE_U32(un::kDeepestFloor, floor);
+  REX_STORE_U8(un::kEntered, 1);
+  REX_STORE_U8(un::kActive, 1);
+  // Script colours are RGBA on PS3 data (ps3_map_gradient.cpp).
+  auto script_colour = [](uint32_t argb) {
+    return eternalsonata::IsPs3Target() ? (argb << 8) | (argb >> 24) : argb;
+  };
+  REX_STORE_U32(un::kGradientTop, script_colour(un::kPalette[un::kFloorPalette[floor]]));
+  REX_STORE_U32(un::kGradientBottom, script_colour(un::kBottomColour));
+}
+
 uint32_t StatusMemberList() {
   return eternalsonata::PartyArrayAddress(eternalsonata::PartyArray::kPosition);
 }
@@ -486,6 +514,7 @@ REX_HOOK_RAW(sub_820F9EC8) {
       REX_STORE_U8(0x8243CB6Au, 0x00);
       REX_STORE_U8(0x8243CB6Bu, 0x00);
       REX_STORE_U8(0x8243CB6Cu, 0x00);
+      ApplyUnisonWarp(encoded_dword, base);
       REX_STORE_U8(0x8243C368u, 1u);
     }
   }

@@ -32,6 +32,41 @@ OVERRIDES = {
     "bqj63": None,  # PS3: string 0 is the "Warp Room Key" prompt
 }
 
+# Mysterious Unison: string 0 is "Basement Level %d", filled from the floor at
+# run time, and each room is reused across floors (src/engine/unison.h). The
+# table names the floors a room appears on.
+UNISON_FLOORS = {
+    1: [1, 2, 3, 4, 5, 8, 9, 11, 12], 2: [1, 2, 3, 4, 5, 9, 11, 12],
+    3: [1, 2, 3, 5, 8, 9, 11, 12], 4: [1, 2, 4, 9, 11, 12], 5: [4, 5, 8, 11, 12],
+    6: [2, 3, 4, 5, 8, 9, 11, 12], 7: [1, 5, 7, 8, 11, 12],
+    8: [2, 3, 7, 8, 9, 10, 11], 9: [1, 2, 3, 4, 5, 7, 8, 10, 11],
+    10: [1, 2, 5, 6, 7, 8, 9, 10, 11, 12], 11: [2, 5, 7, 8, 10, 11, 12],
+    12: [1, 2, 3, 4, 5, 9, 11, 12], 13: [3, 4, 5, 11],
+    14: [2, 3, 4, 5, 9, 10, 11, 12], 15: [1, 3, 11, 12], 16: [5, 8, 9, 10],
+    17: [1, 2, 6, 9, 10, 11, 12], 18: [1, 2, 3, 4, 7, 8, 9, 11, 13],
+    19: [4, 6, 8, 9, 10, 12], 20: [3, 5, 6, 8, 9, 12], 21: [1, 3, 4, 5, 7, 8, 9, 10],
+    23: [2, 11, 13],
+}
+UNISON_FINAL_FLOOR = 13
+
+
+def unison_name(room):
+    if room == 22:
+        return "Mysterious Unison: Entrance"
+    floors = [str(f) for f in UNISON_FLOORS[room] if f != UNISON_FINAL_FLOOR]
+    parts = []
+    if room == 23:
+        parts.append("Relay Station")
+    if floors:
+        parts.append("Basement Level%s %s" % ("s" if len(floors) > 1 else "", ", ".join(floors)))
+    if UNISON_FINAL_FLOOR in UNISON_FLOORS[room]:
+        parts.append("Final Floor")
+    return "Mysterious Unison: " + ", ".join(parts)
+
+
+for _room in range(1, 24):
+    OVERRIDES["uns%02d" % _room] = unison_name(_room)
+
 # Every id with no name in the table is an event/scene file, not a field
 # area: its bulk section references other .e area files and/or MP*.cxs
 # scripts (e.g. rvb40 -> fmt14/zzz02/rvb01/hno01 + MP122.cxs, zzz02 -> the

@@ -517,29 +517,29 @@ tnt44	Tenuto Village: Residence
 tnt45	Tenuto Village: Polka's House
 tnt60	
 tnt61	
-uns01	Mysterious Unison: Basement Level %d
-uns02	Mysterious Unison: Basement Level %d
-uns03	Mysterious Unison: Basement Level %d
-uns04	Mysterious Unison: Basement Level %d
-uns05	Mysterious Unison: Basement Level %d
-uns06	Mysterious Unison: Basement Level %d
-uns07	Mysterious Unison: Basement Level %d
-uns08	Mysterious Unison: Basement Level %d
-uns09	Mysterious Unison: Basement Level %d
-uns10	Mysterious Unison: Basement Level %d
-uns11	Mysterious Unison: Basement Level %d
-uns12	Mysterious Unison: Basement Level %d
-uns13	Mysterious Unison: Basement Level %d
-uns14	Mysterious Unison: Basement Level %d
-uns15	Mysterious Unison: Basement Level %d
-uns16	Mysterious Unison: Basement Level %d
-uns17	Mysterious Unison: Basement Level %d
-uns18	Mysterious Unison: Basement Level %d
-uns19	Mysterious Unison: Basement Level %d
-uns20	Mysterious Unison: Basement Level %d
-uns21	Mysterious Unison: Basement Level %d
-uns22	Mysterious Unison: Basement Level %d
-uns23	Mysterious Unison: Basement Level %d
+uns01	Mysterious Unison: Basement Levels 1, 2, 3, 4, 5, 8, 9, 11, 12
+uns02	Mysterious Unison: Basement Levels 1, 2, 3, 4, 5, 9, 11, 12
+uns03	Mysterious Unison: Basement Levels 1, 2, 3, 5, 8, 9, 11, 12
+uns04	Mysterious Unison: Basement Levels 1, 2, 4, 9, 11, 12
+uns05	Mysterious Unison: Basement Levels 4, 5, 8, 11, 12
+uns06	Mysterious Unison: Basement Levels 2, 3, 4, 5, 8, 9, 11, 12
+uns07	Mysterious Unison: Basement Levels 1, 5, 7, 8, 11, 12
+uns08	Mysterious Unison: Basement Levels 2, 3, 7, 8, 9, 10, 11
+uns09	Mysterious Unison: Basement Levels 1, 2, 3, 4, 5, 7, 8, 10, 11
+uns10	Mysterious Unison: Basement Levels 1, 2, 5, 6, 7, 8, 9, 10, 11, 12
+uns11	Mysterious Unison: Basement Levels 2, 5, 7, 8, 10, 11, 12
+uns12	Mysterious Unison: Basement Levels 1, 2, 3, 4, 5, 9, 11, 12
+uns13	Mysterious Unison: Basement Levels 3, 4, 5, 11
+uns14	Mysterious Unison: Basement Levels 2, 3, 4, 5, 9, 10, 11, 12
+uns15	Mysterious Unison: Basement Levels 1, 3, 11, 12
+uns16	Mysterious Unison: Basement Levels 5, 8, 9, 10
+uns17	Mysterious Unison: Basement Levels 1, 2, 6, 9, 10, 11, 12
+uns18	Mysterious Unison: Basement Levels 1, 2, 3, 4, 7, 8, 9, 11, Final Floor
+uns19	Mysterious Unison: Basement Levels 4, 6, 8, 9, 10, 12
+uns20	Mysterious Unison: Basement Levels 3, 5, 6, 8, 9, 12
+uns21	Mysterious Unison: Basement Levels 1, 3, 4, 5, 7, 8, 9, 10
+uns22	Mysterious Unison: Entrance
+uns23	Mysterious Unison: Relay Station, Basement Levels 2, 11, Final Floor
 wau01	Wah Lava Cave: North Entrance
 wau02	Wah Lava Cave: North Side 1
 wau03	Wah Lava Cave: North Side 2

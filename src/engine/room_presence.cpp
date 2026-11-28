@@ -17,6 +17,7 @@
 #include "battle_layout.h"
 #include "cutscene_system.h"
 #include "target.h"
+#include "unison.h"
 #include "xlast.generated.h"
 
 namespace eternalsonata {
@@ -147,7 +148,11 @@ void RoomPresence::Tick() {
     // Support files without a banner of their own show the raw id.
     const auto& table = AreaNameTable();
     const auto& ps3_table = Ps3AreaNameTable();
-    if (const auto it = table.find(area_id); it != table.end())
+    // Unison rooms are reused across floors; the floor lives in its globals.
+    if (unison::Room(area_id) && ReadGuestU8(memory, unison::kActive))
+      details = unison::NodeName(rex::memory::load_and_swap<uint32_t>(
+          memory->TranslateVirtual<const uint8_t*>(unison::kNode)));
+    else if (const auto it = table.find(area_id); it != table.end())
       details = it->second;
     else if (const auto ps3 = ps3_table.find(area_id); IsPs3Target() && ps3 != ps3_table.end())
       details = ps3->second;
