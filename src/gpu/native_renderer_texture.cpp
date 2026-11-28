@@ -2146,6 +2146,28 @@ uint64_t HashSources(MirroredTexture* entry, uint8_t* memory_base) {
   return combined;
 }
 
+// Arms the watch and hashes the source before an upload reads it. A write that
+// lands during the upload then fires the watch and leaves the hash behind it;
+// hashing after the upload recorded those bytes as uploaded and kept the old
+// image until the guest wrote the texture again. False when the source is not
+// readable yet and nothing was armed.
+bool BaselineSources(MirroredTexture* entry, uint8_t* memory_base, const TextureFetch& fetch,
+                     uint64_t& hash) {
+  // The decode would run it anyway, and its writes belong in the baseline.
+  ReadbackFillForRead(fetch);
+  auto lock = rex::thread::global_critical_region::AcquireDirect();
+  if (entry->watch_dirty.exchange(false, std::memory_order_relaxed))
+    ForgetSourcePointers(entry);
+  if (!SourcesReadable(entry, memory_base))
+    return false;
+  ArmTextureWatch(entry);
+  hash = HashSources(entry, memory_base);
+  return true;
+}
+
+uint64_t g_missed_writes = 0;
+constexpr uint64_t kMaxMissedWriteReports = 32;
+
 namespace {
 
 // Swap in a texture of a different extent or format. Draws hold raw pointers
@@ -2372,7 +2394,8 @@ void* TextureMirrorLookup(uint8_t* memory_base, const TextureFetch& fetch) {
   // A resolve destination first: the frame layer already owns the image, and
   // the guest memory behind that address holds nothing the host wrote.
   if (void* resolved =
-          FrameResolveTextureByAddress(fetch.base_address, fetch.width, fetch.height)) {
+          FrameResolveTextureByAddress(fetch.base_address, fetch.width, fetch.height,
+                                       fetch.format)) {
     ++g_resolve_hits;
     return resolved;
   }
@@ -2415,6 +2438,8 @@ void* TextureMirrorLookup(uint8_t* memory_base, const TextureFetch& fetch) {
     // count distinct textures, not binds.
     if (!candidate->texture) {
       ++g_retries;
+      uint64_t hash = 0;
+      const bool baseline = BaselineSources(candidate, memory_base, fetch, hash);
       g_count_refusals = false;
       const bool filled = FillTexture(candidate, memory_base, fetch, info);
       g_count_refusals = true;
@@ -2422,7 +2447,9 @@ void* TextureMirrorLookup(uint8_t* memory_base, const TextureFetch& fetch) {
         return nullptr;
       ++g_recovered;
       candidate->hashed_frame = g_frame;
-      candidate->content_hash = HashSources(candidate, memory_base);
+      // Without a baseline the entry is unarmed, so the next bind hashes it and
+      // a zero refreshes it.
+      candidate->content_hash = baseline ? hash : 0;
       return candidate->texture.get();
     }
 
@@ -2468,6 +2495,14 @@ void* TextureMirrorLookup(uint8_t* memory_base, const TextureFetch& fetch) {
         hash = HashSources(candidate, memory_base);
       }
       if (hash != candidate->content_hash) {
+        // The periodic hash caught a change no notification reported, so the
+        // watch is missing writes and this texture was stale until now.
+        if (armed && !dirty && ++g_missed_writes <= kMaxMissedWriteReports)
+          REXLOG_WARN(
+              "native_renderer: texture 0x{:08X} {}x{} fmt {} changed without a write "
+              "notification ({} frame(s) since its last hash)",
+              candidate->address, candidate->width, candidate->height, candidate->format,
+              since_hash);
         ++g_refreshed;
         if (candidate->sources.size() > 1)
           ++g_mip_ranges_refreshed;
@@ -2487,15 +2522,12 @@ void* TextureMirrorLookup(uint8_t* memory_base, const TextureFetch& fetch) {
   entry->key_layout = key.layout;
   entry->key_interpretation = key.interpretation;
   entry->sources = TextureSourceRanges(fetch, info);
+  uint64_t hash = 0;
+  const bool baseline = BaselineSources(entry.get(), memory_base, fetch, hash);
   FillTexture(entry.get(), memory_base, fetch, info);
-
-  // Hashed after the upload rather than before, so a source that changed
-  // between the two is noticed on the next bind instead of being recorded as
-  // already current.
   if (entry->texture) {
     entry->hashed_frame = g_frame;
-    ArmTextureWatch(entry.get());
-    entry->content_hash = HashSources(entry.get(), memory_base);
+    entry->content_hash = baseline ? hash : 0;
   }
 
   RenderTexture* result = entry->texture.get();
@@ -2523,8 +2555,8 @@ void LogTextureMirrorSummary() {
     std::lock_guard<std::mutex> lock(g_watch_mutex);
     armed = g_watches.size();
   }
-  REXLOG_DEBUG("native_renderer:   write watches armed={} live={} notifications={}", g_watch_arms,
-              armed, g_watch_hits);
+  REXLOG_DEBUG("native_renderer:   write watches armed={} live={} notifications={} missed={}",
+              g_watch_arms, armed, g_watch_hits, g_missed_writes);
   REXLOG_DEBUG("native_renderer:   mip ranges hashed={} watched={} dirtied={} refreshed={}",
               g_mip_ranges_hashed, g_mip_ranges_watched, g_mip_ranges_dirtied,
               g_mip_ranges_refreshed);

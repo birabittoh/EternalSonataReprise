@@ -64,7 +64,10 @@ void FrameResolve(uint32_t source, uint8_t* memory_base, const TextureFetch& des
 // An address is not a render target forever: the guest can free the buffer and
 // load an ordinary texture into it, and without this an old render target would
 // keep being served in its place.
-void* FrameResolveTextureByAddress(uint32_t address, uint32_t width, uint32_t height);
+// `format`, when known, is checked against the resolve's and a mismatch logged.
+constexpr uint32_t kAnyFormat = ~0u;
+void* FrameResolveTextureByAddress(uint32_t address, uint32_t width, uint32_t height,
+                                   uint32_t format = kAnyFormat);
 
 // True when that same lookup would hand back a render target whose host image is
 // not the guest's own size, i.e. one the render scale shrank or grew. The guest's

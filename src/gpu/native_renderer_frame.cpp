@@ -260,6 +260,10 @@ struct ResolvedTexture {
   // order two copies written in the same frame, and the later one is the one
   // guest memory holds.
   uint64_t resolved_serial = 0;
+  // The guest format the last resolve wrote. A bind asking for another one is
+  // likely an ordinary texture loaded over a freed render target.
+  uint32_t guest_format = 0;
+  uint32_t reuse_reports = 0;
   std::unique_ptr<RenderTexture> texture;
   RenderTextureLayout layout = RenderTextureLayout::UNKNOWN;
 
@@ -2492,6 +2496,7 @@ void FrameResolve(uint32_t source, uint8_t* memory_base, const TextureFetch& des
   ++g_layer_resolves[size_t(target->layer)];
   destination->resolved_frame = g_frame;
   destination->resolved_serial = ++g_resolve_serial;
+  destination->guest_format = dest_fetch.format;
   // The box's right edge, so a copy that stops at the content rather than at the
   // margin is visible as a number rather than as a black bar.
   LayerTrace("resolve", target, uint32_t(host_x2));
@@ -2509,7 +2514,8 @@ void FrameResolve(uint32_t source, uint8_t* memory_base, const TextureFetch& des
   }
 }
 
-void* FrameResolveTextureByAddress(uint32_t address, uint32_t width, uint32_t height) {
+void* FrameResolveTextureByAddress(uint32_t address, uint32_t width, uint32_t height,
+                                   uint32_t format) {
   if (address == 0)
     return nullptr;
   // The freshest copy, not the drawing layer's. The guest ends a field frame
@@ -2536,6 +2542,13 @@ void* FrameResolveTextureByAddress(uint32_t address, uint32_t width, uint32_t he
     }
   }
   if (best != nullptr) {
+    if (format != kAnyFormat && format != best->guest_format && best->reuse_reports < 4) {
+      ++best->reuse_reports;
+      REXLOG_WARN(
+          "native_renderer: bind of 0x{:08X} {}x{} fmt {} served by a render target resolved "
+          "as fmt {}, {} frame(s) ago",
+          address, width, height, format, best->guest_format, g_frame - best->resolved_frame);
+    }
     RippleNoteBind(address, width, height, best, false);
     return best->texture.get();
   }
