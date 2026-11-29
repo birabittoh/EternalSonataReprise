@@ -64,8 +64,8 @@ the game logs a warning (`server ignored unknown ids`).
 
 ## What is sent
 
-* Your progress: milestone and stat values by id, the game version and the
-  platform (`win-amd64`, `linux-amd64`, `android-arm64`, ...).
+* Your progress: milestone and stat values by id, the game version, the
+  release of the game data (`360` or `ps3`) and the platform (`win-amd64`, `linux-amd64`, `android-arm64`, ...).
 * Seconds spent in each area while playing (not in menus, pause or loading),
   split into first playthrough and Encore.
 * The current area name, a label such as `Forte Village (Chapter 1:
@@ -88,6 +88,14 @@ the game logs a warning (`server ignored unknown ids`).
 * A device name (the host name) and a random install id.
 
 No save files, no account credentials and no other files are sent.
+
+## Releases
+
+The game reports whether it runs on 360 or PS3 data. The app then shows only
+what exists there: on PS3 the party has twelve characters (Crescendo and
+Serenade join the ten of the 360) with their `joined_*` and `level_*` entries
+and a twelve character roster goal (`party_roster_ps3`); on 360 the extra two
+and that goal are hidden and the roster goal (`party_roster`) counts ten.
 
 ## Mods
 

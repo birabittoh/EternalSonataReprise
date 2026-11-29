@@ -367,39 +367,11 @@ int32_t CachedEnemyType(uint32_t model) {
   return type;
 }
 
-// Character slot -> cached model handle (see field_player_model_override.cpp).
-// A kind 2 object built from one of these models is a party member.
-constexpr uint32_t kPartyModelSlots[10] = {
-    0x82420AFCu, 0x82420B00u, 0x82420B04u, 0x82420B08u, 0x82420B0Cu,
-    0x82420B10u, 0x82420B14u, 0x82420B18u, 0x82420B20u, 0x82420B1Cu,
-};
-
-bool IsPartyModel(uint32_t model) {
-  if (!model) {
-    return false;
-  }
-  char name[16];
-  const bool named = ModelName(model, name);
-  for (const uint32_t slot : kPartyModelSlots) {
-    const uint32_t party = LoadGuestU32(slot);
-    if (!party) {
-      continue;
-    }
-    char party_name[16];
-    if (party == model ||
-        (named && ModelName(party, party_name) &&
-         std::strncmp(name, party_name, sizeof(name)) == 0)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // Field enemies and NPCs the field draws this frame. sub_820EDC38 draws an
 // object when its shown flag is set and its hidden state bit is clear; a
 // defeated enemy is deleted from the list by lib.e export 20072 through native
-// 1063. Kind 1 is the leader, so characters here exclude it; party members
-// that a script places as kind 2 are told apart by their model.
+// 1063. Kind 1 is the leader and is left out; every other kind 2 object, party
+// characters a script places included, is reported as an NPC.
 void RefreshFieldActors(bool field) {
   EternalSonataFieldActor enemies[kMaxFieldEnemies];
   EternalSonataFieldActor npcs[kMaxFieldNpcs];
@@ -423,9 +395,6 @@ void RefreshFieldActors(bool field) {
         continue;
       }
       const uint32_t model = LoadGuestU32(node + kObjectModel);
-      if (npc && IsPartyModel(model)) {
-        continue;
-      }
       EternalSonataFieldActor& actor = enemy ? enemies[enemy_count] : npcs[npc_count];
       g_get_scene_position(scratch, kSceneManager, scene);
       const auto position = ReadVector(vec);

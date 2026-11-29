@@ -120,8 +120,8 @@ typedef struct EternalSonataFieldActor {
 typedef int (*EternalSonataGetFieldEnemiesFn)(EternalSonataFieldActor* out, int max);
 
 // Fills up to `max` live field NPCs of the current area (objects made by lib.e
-// export 20049 that the field draws this frame), leaving out the leader and
-// party members. object_id is the script id, enemy_type is -1. Same return
+// export 20049 that the field draws this frame), leaving out the leader (party
+// characters a script places are included). object_id is the script id, enemy_type is -1. Same return
 // values and sampling as EternalSonataGetFieldEnemies.
 typedef int (*EternalSonataGetFieldNpcsFn)(EternalSonataFieldActor* out, int max);
 

@@ -51,6 +51,7 @@
 #include "eternalsonata_piano_music_api.h"
 #include "eternalsonata_save_api.h"
 #include "native_renderer.h"
+#include "target.h"
 #include "ui_text.h"
 
 #ifndef ETERNALSONATA_VERSION
@@ -103,8 +104,11 @@ using Clock = std::chrono::steady_clock;
 rcomp::rexglue::Strings LocalizedStrings();
 
 constexpr const char* kCharIds[] = {"allegretto", "polka",   "beat",     "frederic", "viola",
-                                    "salsa",      "jazz",    "falsetto", "claves",   "march"};
-constexpr int kCharCount = 10;
+                                    "salsa",      "jazz",    "falsetto", "claves",   "march",
+                                    "crescendo",  "serenade"};
+constexpr int kNativeCharCount = 10;
+// Crescendo and Serenade exist only on PS3 data; the 360 never reports them.
+int CharCount() { return IsPs3Target() ? 12 : kNativeCharCount; }
 constexpr const char* kChapterTitles[] = {"Raindrops", "Revolution", "Fantaisie-Impromptu",
                                           "Grande Valse Brillante", "Nocturne", "Tristesse",
                                           "Heroic", "Heaven's Mirror"};
@@ -643,7 +647,7 @@ void UpdatePartySnapshot(bool party_ok) {
   std::ostringstream o;
   o << "{\"members\":[";
   bool first = true;
-  for (int c = 1; c <= kCharCount; ++c) {
+  for (int c = 1; c <= CharCount(); ++c) {
     EternalSonataCharacterStats st{};
     if (EternalSonataIsCharacterInParty(c) != 1 || EternalSonataGetCharacterStats(c, &st) < 0) continue;
     o << (first ? "" : ",") << "{\"id\":\"" << kCharIds[c - 1] << "\",\"level\":" << st.level
@@ -777,7 +781,7 @@ void Poll() {
     int joined = 0;
     int highest = 0;
     bool any99 = false;
-    for (int c = 1; c <= kCharCount; ++c) {
+    for (int c = 1; c <= CharCount(); ++c) {
       const std::string joined_id = std::string("joined_") + kCharIds[c - 1];
       const bool in_party = EternalSonataIsCharacterInParty(c) == 1;
       if (in_party) Latch(joined_id);
@@ -795,7 +799,8 @@ void Poll() {
     if (highest > 0) rcomp_set_stat_i64("highest_level", highest);
     if (any99) Latch("level_99");
     else if (!g->latched.count("level_99")) rcomp_set_milestone("level_99", 0, 0);
-    Counter("party_roster", joined, kCharCount);
+    // One roster goal per release, since the total differs.
+    Counter(IsPs3Target() ? "party_roster_ps3" : "party_roster", joined, CharCount());
     const int party_level = EternalSonataGetPartyLevel();
     if (party_level >= 0) rcomp_set_stat_i64("party_level", party_level);
   }
@@ -1141,6 +1146,7 @@ void BindCompanionSystem(rex::Runtime* runtime, rex::ui::ImGuiDrawer* drawer,
     std::lock_guard<std::mutex> lock(g->mu);
     ReplayPersisted();
   }
+  rcomp_set_variant(IsPs3Target() ? "ps3" : "360");
   rcomp_set_fetch_callback(
       [](void*, int what, int ok) { (what == 0 ? g_fetch_catalogue : g_fetch_state) = ok ? 1 : 0; },
       nullptr);
