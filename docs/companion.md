@@ -69,9 +69,9 @@ the game logs a warning (`server ignored unknown ids`).
 * Seconds spent in each area while playing (not in menus, pause or loading),
   split into first playthrough and Encore.
 * The current area name, a label such as `Forte Village (Chapter 1:
-  Raindrops)`, and your position on the current area's map (the area id and
-  the x and z of the party leader), updated at most once a second while you
-  move.
+  Raindrops)`, and your position and facing on the current area's map (the
+  area id, the x and z of the party leader and which way they are turned),
+  updated at most once a second while you move or turn.
 * Native achievement unlock state (ids 1 to 22). Achievements added by mods are
   not sent.
 * Screenshots: the game image only, never the pairing dialog or other overlays,

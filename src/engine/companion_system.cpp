@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -87,6 +88,7 @@ ES_API(EternalSonataIsCutsceneActive);
 ES_API(EternalSonataIsPartyAvailable);
 ES_API(EternalSonataGetPlayTime);
 ES_API(EternalSonataGetFieldPosition);
+ES_API(EternalSonataGetFieldFacing);
 
 namespace eternalsonata {
 namespace {
@@ -175,6 +177,8 @@ struct State {
   std::string area_id;  // lowercase cfdata id of the current field area
   float last_location_x = 0;
   float last_location_z = 0;
+  float last_location_yaw = 0;
+  bool last_location_has_yaw = false;
   bool last_location_placed = false;
   bool battle_active = false;
   bool outcome_seen = false;
@@ -411,30 +415,47 @@ void UpdateLabel(bool playing, int chapter, int encore) {
   }
 }
 
-// Position on the area map (cfdata id, world x/z). The poll runs about once a
-// second, and the client only syncs when the value changes, so a small move
-// threshold keeps idle jitter off the wire. Off the field (battle, menus,
-// transitions) the last location stays; a new area with no position yet goes
-// out label only. g->mu held.
+// Position and facing on the area map (cfdata id, world x/z, yaw). The poll
+// runs about once a second; a small move or turn threshold keeps idle jitter off
+// the wire while walking still shows up on the phone within a poll. Off the
+// field (battle, menus, transitions) the last location stays; a new area with
+// no position yet goes out label only. g->mu held.
 void UpdateLocation() {
-  constexpr float kMoveThreshold = 1.0f;
+  constexpr float kMoveThreshold = 0.25f;
+  constexpr float kTurnThreshold = 15.0f * 3.14159265f / 180.0f;
+  constexpr float kTwoPi = 6.2831853f;
   EternalSonataFieldPosition pos{};
   const bool field = EternalSonataGetFieldPosition(&pos) >= 0 && !g->area_id.empty();
   const bool area_changed = g->area != g->last_location_area || g->area_id != g->last_location_id;
   if (field) {
+    EternalSonataFieldFacing facing{};
+    const bool has_yaw = EternalSonataGetFieldFacing(&facing) >= 0 && std::isfinite(facing.yaw);
     const float dx = pos.x - g->last_location_x;
     const float dz = pos.z - g->last_location_z;
     const bool placed = g->last_location_placed && g->area_id == g->last_location_id;
-    if (placed && dx * dx + dz * dz < kMoveThreshold * kMoveThreshold && g->area == g->last_location_area)
+    float turn = 0;
+    if (has_yaw && g->last_location_has_yaw) {
+      turn = std::fabs(std::remainder(facing.yaw - g->last_location_yaw, kTwoPi));
+    }
+    const bool heading_changed = has_yaw != g->last_location_has_yaw || turn > kTurnThreshold;
+    if (placed && dx * dx + dz * dz < kMoveThreshold * kMoveThreshold && !heading_changed &&
+        g->area == g->last_location_area)
       return;
     g->last_location_placed = true;
     g->last_location_x = pos.x;
     g->last_location_z = pos.z;
+    g->last_location_yaw = has_yaw ? facing.yaw : 0.0f;
+    g->last_location_has_yaw = has_yaw;
     g->last_location_area = g->area;
     g->last_location_id = g->area_id;
-    rcomp_set_location(g->area_id.c_str(), pos.x, pos.z, g->area.c_str());
+    if (has_yaw) {
+      rcomp_set_location_heading(g->area_id.c_str(), pos.x, pos.z, facing.yaw, g->area.c_str());
+    } else {
+      rcomp_set_location(g->area_id.c_str(), pos.x, pos.z, g->area.c_str());
+    }
   } else if (area_changed) {
     g->last_location_placed = false;
+    g->last_location_has_yaw = false;
     g->last_location_area = g->area;
     g->last_location_id = g->area_id;
     rcomp_set_location("", 0, 0, g->area.c_str());
