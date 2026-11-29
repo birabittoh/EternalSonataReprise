@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 namespace rex::ui {
 class Window;
@@ -67,6 +68,12 @@ void RegisterNativeRendererCvars();
 // rate, and the framerate work makes that vary, so a callback must derive
 // elapsed time from a clock rather than counting calls.
 void SetGuestFrameCallback(std::function<void()> callback);
+
+// One-off capture of the guest image as the present blit sees it, so host
+// overlays are not in it. Request on a guest frame; poll Take on later frames
+// until it returns true (the GPU copy has retired). rgba is top-down.
+void RequestPresentCapture();
+bool TakePresentCapture(std::vector<uint8_t>& rgba, int& width, int& height);
 
 // Brings up the rendering backend. Call once the window exists and before the
 // guest starts executing, so no guest D3D call can arrive ahead of it. Later

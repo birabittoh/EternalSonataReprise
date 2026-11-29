@@ -10,6 +10,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <atomic>
 #include <vector>
 
 #include <rex/cvar.h>
@@ -3400,6 +3401,57 @@ void ApplyPendingExtent() {
               g_render_extent_width, g_render_extent_height, retired_targets);
 }
 
+// One-off capture of the guest image the present blit samples. It is the guest
+// output before the host overlays (ImGui) are drawn on the swapchain.
+struct PresentCaptureState {
+  std::atomic<bool> requested{false};
+  bool pending = false;
+  uint64_t frame = 0;
+  std::unique_ptr<RenderBuffer> buffer;
+  uint8_t* mapped = nullptr;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t row_bytes = 0;
+};
+PresentCaptureState g_capture;
+
+void RecordPresentCapture(RenderCommandList* commands, ResolvedTexture* source) {
+  RenderDevice* device = PlumeDevice();
+  if (device == nullptr)
+    return;
+  const uint32_t w = source->image_width != 0 ? source->image_width : source->width;
+  const uint32_t h = source->image_height != 0 ? source->image_height : source->height;
+  if (w == 0 || h == 0)
+    return;
+  if (g_capture.buffer) {
+    g_capture.buffer->unmap();
+    g_capture.buffer.reset();
+    g_capture.mapped = nullptr;
+  }
+  g_capture.row_bytes = AlignUp(w * 4, kReadbackRowAlignment);
+  g_capture.buffer = device->createBuffer(
+      RenderBufferDesc::ReadbackBuffer(uint64_t(g_capture.row_bytes) * h));
+  if (!g_capture.buffer)
+    return;
+  g_capture.mapped = static_cast<uint8_t*>(g_capture.buffer->map());
+  if (g_capture.mapped == nullptr) {
+    g_capture.buffer.reset();
+    return;
+  }
+  g_capture.width = w;
+  g_capture.height = h;
+  Transition(commands, source->texture.get(), source->layout, RenderBarrierStage::COPY,
+             RenderTextureLayout::COPY_SOURCE);
+  commands->copyTextureRegion(
+      RenderTextureCopyLocation::PlacedFootprint(g_capture.buffer.get(), kColorFormat, w, h, 1,
+                                                 g_capture.row_bytes / 4),
+      RenderTextureCopyLocation::Subresource(source->texture.get()), 0, 0, 0, nullptr);
+  Transition(commands, source->texture.get(), source->layout, RenderBarrierStage::GRAPHICS,
+             RenderTextureLayout::SHADER_READ);
+  g_capture.pending = true;
+  g_capture.frame = g_frame;
+}
+
 bool FramePreparePresent(RenderCommandList* commands) {
   ++g_frame;
   ReadbackSettle(g_frame);
@@ -3437,6 +3489,8 @@ bool FramePreparePresent(RenderCommandList* commands) {
   // pass around a barrier issued inside one.
   Transition(commands, source->texture.get(), source->layout, RenderBarrierStage::GRAPHICS,
              RenderTextureLayout::SHADER_READ);
+  if (!g_capture.pending && g_capture.requested.exchange(false))
+    RecordPresentCapture(commands, source);
 
   const bool linear = !NativeRenderPixelatedScaling();
   if (g_blit.bound_texture != source->texture.get() || g_blit.bound_linear != linear) {
@@ -3491,6 +3545,36 @@ void FramePresentGuestImage(RenderCommandList* commands, uint32_t width, uint32_
   ++g_composites;
 }
 
+void RequestPresentCapture() { g_capture.requested.store(true); }
+
+bool TakePresentCapture(std::vector<uint8_t>& rgba, int& width, int& height) {
+  if (!g_capture.pending || !PlumeFrameRetired(g_capture.frame))
+    return false;
+  g_capture.pending = false;
+  if (!g_capture.mapped)
+    return false;
+  const uint32_t w = g_capture.width;
+  const uint32_t h = g_capture.height;
+  rgba.resize(size_t(w) * h * 4);
+  for (uint32_t y = 0; y < h; ++y) {
+    const uint8_t* in = g_capture.mapped + size_t(y) * g_capture.row_bytes;
+    uint8_t* out = rgba.data() + size_t(y) * w * 4;
+    for (uint32_t x = 0; x < w; ++x) {
+      out[x * 4 + 0] = in[x * 4 + 2];
+      out[x * 4 + 1] = in[x * 4 + 1];
+      out[x * 4 + 2] = in[x * 4 + 0];
+      out[x * 4 + 3] = 255;
+    }
+  }
+  width = int(w);
+  height = int(h);
+  // The one-off buffer is not kept: a capture is rare.
+  g_capture.buffer->unmap();
+  g_capture.buffer.reset();
+  g_capture.mapped = nullptr;
+  return true;
+}
+
 RenderFormat FrameColorFormat() { return kColorFormat; }
 RenderFormat FrameDepthFormat() { return kDepthFormat; }
 
@@ -3499,6 +3583,9 @@ void ShutdownFrameTargets() {
   // guest pages protected on their behalf, and leaving those protected would
   // fault the guest on memory nothing is watching any more.
   ReadbackForgetAll();
+  g_capture.pending = false;
+  g_capture.mapped = nullptr;
+  g_capture.buffer.reset();
   for (auto& resolved : g_resolved) {
     if (resolved->readback && resolved->readback_mapped != nullptr) {
       resolved->readback->unmap();
