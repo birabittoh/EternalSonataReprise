@@ -7,3 +7,6 @@
 [submodule "ext/libadrenotools"]
 	path = ext/libadrenotools
 	url = https://github.com/bylaws/libadrenotools.git
+[submodule "ext/recomp-companion"]
+	path = ext/recomp-companion
+	url = https://github.com/birabittoh/recomp-companion.git
