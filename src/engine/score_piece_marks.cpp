@@ -10,6 +10,7 @@
 // the rest.
 
 #include "score_piece_marks.h"
+#include "score_piece_numbers.h"
 
 #include <algorithm>
 #include <array>
@@ -343,6 +344,7 @@ REX_EXTERN(__imp__sub_8220DEC8);
 // sub_8220A588(menu) builds the screen, the Mark sprite among it.
 REX_HOOK_RAW(sub_8220A588) {
   const std::uint32_t menu = ctx.r3.u32;
+  score_piece_numbers::MenuBuilding(menu);
   g_building = menu;
   g_made = false;
   __imp__sub_8220A588(ctx, base);
@@ -439,6 +441,7 @@ REX_HOOK_RAW(sub_8220E550) {
 // byte_8243FCF4, which is put right again after.
 REX_HOOK_RAW(sub_8220DEC8) {
   __imp__sub_8220DEC8(ctx, base);
+  score_piece_numbers::Tick(ctx, base);
   const std::uint8_t lowest = LowestMarked(eternalsonata::ScorePieceMarks());
   if (REX_LOAD_U8(kMarkAddr) != lowest)
     REX_STORE_U8(kMarkAddr, lowest);
