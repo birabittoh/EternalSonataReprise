@@ -90,6 +90,7 @@ ES_API(EternalSonataIsPartyAvailable);
 ES_API(EternalSonataGetPlayTime);
 ES_API(EternalSonataGetFieldPosition);
 ES_API(EternalSonataGetFieldFacing);
+ES_API(EternalSonataGetFlag);
 ES_API(EternalSonataCopyFlags);
 ES_API(EternalSonataAreFlagsAvailable);
 
@@ -815,6 +816,17 @@ void Poll() {
       std::snprintf(id, sizeof(id), "score_piece_%02d", n);
       if (EternalSonataIsScorePieceUnlocked(n) == 1) Latch(id);
       else if (!g->latched.count(id)) rcomp_set_milestone(id, 0, 0);
+    }
+  }
+
+  // PS3 costumes: the give sets one flag each, the inventory never counts them.
+  if (IsPs3Target()) {
+    static constexpr struct { const char* id; int flag; } kCostumes[] = {
+        {"costume_allegretto_2", 1973}, {"costume_polka_2", 1974},
+        {"costume_polka_3", 1975},      {"costume_beat_2", 1976}};
+    for (const auto& c : kCostumes) {
+      if (EternalSonataGetFlag(c.flag) == 1) Latch(c.id);
+      else if (!g->latched.count(c.id)) rcomp_set_milestone(c.id, 0, 0);
     }
   }
 
