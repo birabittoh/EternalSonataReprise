@@ -22,6 +22,7 @@ REX_EXTERN(sub_821EFCF0);
 REX_EXTERN(sub_821D3E48);
 REX_EXTERN(sub_821D3890);
 REX_EXTERN(sub_821D4598);
+REX_EXTERN(sub_821D4270);
 REX_EXTERN(sub_821783E0);
 REX_EXTERN(sub_82178438);
 REX_EXTERN(sub_8217BF28);
@@ -51,14 +52,23 @@ constexpr float kClipBottom = 665.0f;
 // The list panel's width, for a row whose width does not read sensibly.
 constexpr float kRowWidth = 1150.0f;
 
-// The text: box and size, its place from the row's top right corner, and a
-// priority above the row sprite's 20 under the same node.
+// The text: box and size, its place from the row's top right corner, and its
+// slot in the row node's child list, above the row sprite's 20.
 constexpr std::uint32_t kTextW = 120;
 constexpr std::uint32_t kTextH = 44;
 constexpr std::uint32_t kTextSize = 36;
 constexpr float kMarginX = 16.0f;
 constexpr float kMarginY = 8.0f;
 constexpr std::uint32_t kTextPriority = 24;
+
+// Draw order follows each object's own priority (sub_82178950), not the child
+// list. A screen at depth d draws images at 10d+bias+15 and texts at +16, so
+// a stock text sits under the rows' fixed 20 and the Mark's 22. +24 tops the
+// whole screen yet stays under the next depth's images at +25.
+constexpr std::uint32_t kRootDepth = 2833u;
+constexpr std::uint32_t kRootBias = 2834u;
+constexpr int kDrawAboveScreen = 24;
+constexpr int kDrawAboveRows = 24;
 
 struct Number {
   std::uint32_t text = kNone;
@@ -128,6 +138,14 @@ std::uint32_t MakeText(PPCContext& ctx, std::uint8_t* base) {
     call.r4.u64 = window;
     call.r5.u64 = 1;
     sub_821D3E48(call, base);
+    const std::uint32_t root = REX_LOAD_U32(kUiRootAddr);
+    const int depth = REX_LOAD_U8(root + kRootDepth);
+    const int bias = static_cast<std::int8_t>(REX_LOAD_U8(root + kRootBias));
+    call = ctx;
+    call.r3.u64 = kTextManager;
+    call.r4.u64 = window;
+    call.r5.s64 = std::max(kDrawAboveRows, 10 * depth + bias + kDrawAboveScreen);
+    sub_821D4270(call, base);
   }
   return handle;
 }
