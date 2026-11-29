@@ -772,8 +772,8 @@ Party members speak in NPC handlers too.
 
 ### Hit volumes and entry points
 
-Both live in the map model (object 3's `NMDL`), in hundredths of a world
-unit:
+Both live in the map model (object 3's `NMDL`), as i16 in 1/64 world units
+like the walk mesh:
 
 * `NCLS`: u16 at `+0`, 64 u16 group ends, u16 count at `+130`, then 48 byte
   shapes `{u8 shape (1 box, 2 cylinder), u8 n, s16 -1, s16 x, y, z, u16 rx,
