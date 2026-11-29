@@ -74,6 +74,12 @@ void SetGuestFrameCallback(std::function<void()> callback);
 // until it returns true (the GPU copy has retired). rgba is top-down.
 void RequestPresentCapture();
 bool TakePresentCapture(std::vector<uint8_t>& rgba, int& width, int& height);
+// The same capture split in two: rgba is the game image without the UI, and
+// ui_rgba the UI alone, same size, straight alpha. ui_rgba is left empty when
+// the frame had no UI over a world (a full screen menu, or no UI at all), and
+// rgba is then the presented image.
+bool TakePresentCaptureLayers(std::vector<uint8_t>& rgba, int& width, int& height,
+                              std::vector<uint8_t>& ui_rgba);
 
 // Brings up the rendering backend. Call once the window exists and before the
 // guest starts executing, so no guest D3D call can arrive ahead of it. Later

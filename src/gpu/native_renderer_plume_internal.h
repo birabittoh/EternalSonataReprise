@@ -120,6 +120,12 @@ plume::RenderFramebuffer* FrameBindDrawTargets(plume::RenderCommandList* command
                                                bool screen_composite, bool scene_sprite,
                                                bool self_composite, bool screen_image);
 
+// On a companion capture frame, binds the UI layer's image when the draw just
+// bound is a UI draw, for the caller to repeat it there; FrameUiLayerEnd puts
+// the guest's attachment back.
+bool FrameUiLayerBegin(plume::RenderCommandList* commands);
+void FrameUiLayerEnd(plume::RenderCommandList* commands);
+
 // Publish the window's size as the extent every "resolution" target is built at.
 // Call once per frame, on the guest thread, at the frame boundary: the extent is
 // part of a target's identity, so a change mid frame would have a resolve read

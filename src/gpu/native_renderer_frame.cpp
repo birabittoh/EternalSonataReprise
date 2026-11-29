@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <atomic>
+#include <cstring>
 #include <vector>
 
 #include <rex/cvar.h>
@@ -2896,6 +2897,121 @@ void LayerClipScale(const GuestTarget* target, float* x, float* y,
   FrameWorldClipScale(x, y);
 }
 
+// --- The companion capture's two layers ---
+//
+// On a capture frame the world is copied out at the first UI draw after the
+// marker, and every UI draw into that screen target is drawn a second time
+// into a transparent image. A frame with no marker (a full screen menu) or no
+// UI draw keeps only the presented image.
+struct LayerCapture {
+  bool armed = false;
+  bool snapped = false;
+  bool draw = false;
+  bool draw_depth = false;
+  GuestTarget* screen = nullptr;
+  RenderFramebuffer* guest_framebuffer = nullptr;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t samples = 0;
+  std::unique_ptr<RenderTexture> game;
+  RenderTextureLayout game_layout = RenderTextureLayout::UNKNOWN;
+  std::unique_ptr<RenderTexture> ui;
+  RenderTextureLayout ui_layout = RenderTextureLayout::UNKNOWN;
+  std::unique_ptr<RenderTexture> ui_depth;
+  RenderTextureLayout ui_depth_layout = RenderTextureLayout::UNKNOWN;
+  std::unique_ptr<RenderTexture> ui_single;
+  RenderTextureLayout ui_single_layout = RenderTextureLayout::UNKNOWN;
+  std::unique_ptr<RenderFramebuffer> framebuffer;
+  std::unique_ptr<RenderFramebuffer> framebuffer_depth;
+};
+LayerCapture g_layers;
+
+void LayerCaptureRelease(bool retire) {
+  auto drop_texture = [retire](std::unique_ptr<RenderTexture>& texture) {
+    if (texture && retire)
+      RetireBatch().textures.push_back(std::move(texture));
+    texture.reset();
+  };
+  auto drop_framebuffer = [retire](std::unique_ptr<RenderFramebuffer>& framebuffer) {
+    if (framebuffer && retire)
+      RetireBatch().framebuffers.push_back(std::move(framebuffer));
+    framebuffer.reset();
+  };
+  drop_framebuffer(g_layers.framebuffer);
+  drop_framebuffer(g_layers.framebuffer_depth);
+  drop_texture(g_layers.game);
+  drop_texture(g_layers.ui);
+  drop_texture(g_layers.ui_depth);
+  drop_texture(g_layers.ui_single);
+  g_layers.width = g_layers.height = g_layers.samples = 0;
+}
+
+bool LayerCaptureEnsure(GuestTarget* screen) {
+  if (g_layers.ui && g_layers.width == screen->host_width &&
+      g_layers.height == screen->host_height && g_layers.samples == screen->samples)
+    return true;
+  RenderDevice* device = PlumeDevice();
+  if (device == nullptr)
+    return false;
+  LayerCaptureRelease(true);
+  const uint32_t w = screen->host_width;
+  const uint32_t h = screen->host_height;
+  const RenderMultisampling multisampling(screen->samples);
+  g_layers.game = device->createTexture(RenderTextureDesc::ColorTarget(w, h, kColorFormat));
+  g_layers.ui =
+      device->createTexture(RenderTextureDesc::ColorTarget(w, h, kColorFormat, multisampling));
+  g_layers.ui_depth =
+      device->createTexture(RenderTextureDesc::DepthTarget(w, h, kDepthFormat, multisampling));
+  if (screen->samples > 1)
+    g_layers.ui_single = device->createTexture(RenderTextureDesc::ColorTarget(w, h, kColorFormat));
+  g_layers.game_layout = g_layers.ui_layout = g_layers.ui_depth_layout =
+      g_layers.ui_single_layout = RenderTextureLayout::UNKNOWN;
+  if (!g_layers.game || !g_layers.ui || !g_layers.ui_depth ||
+      (screen->samples > 1 && !g_layers.ui_single)) {
+    LayerCaptureRelease(false);
+    return false;
+  }
+  const RenderTexture* color = g_layers.ui.get();
+  RenderFramebufferDesc desc;
+  desc.colorAttachments = &color;
+  desc.colorAttachmentsCount = 1;
+  g_layers.framebuffer = device->createFramebuffer(desc);
+  desc.depthAttachment = g_layers.ui_depth.get();
+  g_layers.framebuffer_depth = device->createFramebuffer(desc);
+  if (!g_layers.framebuffer || !g_layers.framebuffer_depth) {
+    LayerCaptureRelease(false);
+    return false;
+  }
+  g_layers.width = w;
+  g_layers.height = h;
+  g_layers.samples = screen->samples;
+  return true;
+}
+
+// The world as it is before the first UI draw lands on it, and an empty layer
+// for the UI draws to repeat into.
+void LayerCaptureSnap(RenderCommandList* commands, GuestTarget* screen) {
+  g_layers.snapped = true;
+  if (!LayerCaptureEnsure(screen))
+    return;
+  const TargetImage source = SingleSampled(commands, screen);
+  if (source.texture == nullptr)
+    return;
+  Transition(commands, source.texture, *source.layout, RenderBarrierStage::COPY,
+             RenderTextureLayout::COPY_SOURCE);
+  Transition(commands, g_layers.game.get(), g_layers.game_layout, RenderBarrierStage::COPY,
+             RenderTextureLayout::COPY_DEST);
+  commands->copyTexture(g_layers.game.get(), source.texture);
+  Transition(commands, g_layers.ui.get(), g_layers.ui_layout, RenderBarrierStage::GRAPHICS,
+             RenderTextureLayout::COLOR_WRITE);
+  Transition(commands, g_layers.ui_depth.get(), g_layers.ui_depth_layout,
+             RenderBarrierStage::GRAPHICS, RenderTextureLayout::DEPTH_WRITE);
+  BindFramebuffer(commands, g_layers.framebuffer_depth.get());
+  commands->clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+  commands->clearDepthStencil(true, true, 1.0f, 0);
+  g_layers.screen = screen;
+}
+
 RenderFramebuffer* FrameBindDrawTargets(RenderCommandList* commands, uint32_t* width,
                                         uint32_t* height, float* scale_x, float* scale_y,
                                         int32_t* offset_x, int32_t* offset_y,
@@ -2939,6 +3055,19 @@ RenderFramebuffer* FrameBindDrawTargets(RenderCommandList* commands, uint32_t* w
     }
   }
 
+  g_layers.draw = false;
+  if (g_layers.armed && color != nullptr && color->layer == GuestLayer::kComposite) {
+    const bool world_draw = screen_image || self_composite ||
+        ((screen_composite || scene_sprite) && g_marker_seen);
+    if (!g_layers.snapped && g_marker_seen && !world_draw && color->resolution &&
+        color->width == 1280)
+      LayerCaptureSnap(commands, color);
+    g_layers.draw = g_layers.screen == color && g_layers.ui != nullptr;
+    g_layers.draw_depth = depth != nullptr && depth->texture &&
+        depth->host_width == color->host_width && depth->host_height == color->host_height &&
+        depth->samples == color->samples;
+  }
+
   if (color) {
     Transition(commands, color->texture.get(), color->layout, RenderBarrierStage::GRAPHICS,
                RenderTextureLayout::COLOR_WRITE);
@@ -2953,6 +3082,7 @@ RenderFramebuffer* FrameBindDrawTargets(RenderCommandList* commands, uint32_t* w
     return nullptr;
 
   BindFramebuffer(commands, framebuffer);
+  g_layers.guest_framebuffer = framebuffer;
   RippleNoteDrawTarget(color);
   GuestTarget* drawn = color != nullptr ? color : depth;
   ++g_layer_draws[size_t(drawn->layer)];
@@ -3002,6 +3132,19 @@ uint32_t FrameDrawSampleCount() {
   if (target == nullptr)
     target = BoundDepthTarget(layer);
   return target != nullptr ? target->samples : 1;
+}
+
+bool FrameUiLayerBegin(RenderCommandList* commands) {
+  if (!g_layers.draw)
+    return false;
+  BindFramebuffer(commands, g_layers.draw_depth ? g_layers.framebuffer_depth.get()
+                                                : g_layers.framebuffer.get());
+  return true;
+}
+
+void FrameUiLayerEnd(RenderCommandList* commands) {
+  if (g_layers.guest_framebuffer != nullptr)
+    BindFramebuffer(commands, g_layers.guest_framebuffer);
 }
 
 const void* FrameCurrentColorTexture() {
@@ -3402,50 +3545,88 @@ void ApplyPendingExtent() {
 }
 
 // One-off capture of the guest image the present blit samples. It is the guest
-// output before the host overlays (ImGui) are drawn on the swapchain.
-struct PresentCaptureState {
-  std::atomic<bool> requested{false};
-  bool pending = false;
-  uint64_t frame = 0;
+// output before the host overlays (ImGui) are drawn on the swapchain. A request
+// arms the next frame, whose end records the readbacks.
+struct CaptureReadback {
   std::unique_ptr<RenderBuffer> buffer;
   uint8_t* mapped = nullptr;
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t row_bytes = 0;
+
+  void Reset() {
+    if (buffer && mapped != nullptr)
+      buffer->unmap();
+    buffer.reset();
+    mapped = nullptr;
+  }
+};
+
+struct PresentCaptureState {
+  std::atomic<bool> requested{false};
+  bool pending = false;
+  uint64_t frame = 0;
+  CaptureReadback base;
+  CaptureReadback ui;
 };
 PresentCaptureState g_capture;
 
-void RecordPresentCapture(RenderCommandList* commands, ResolvedTexture* source) {
+bool RecordReadback(RenderCommandList* commands, RenderTexture* texture,
+                    RenderTextureLayout& layout, uint32_t w, uint32_t h,
+                    CaptureReadback& readback) {
   RenderDevice* device = PlumeDevice();
-  if (device == nullptr)
-    return;
-  const uint32_t w = source->image_width != 0 ? source->image_width : source->width;
-  const uint32_t h = source->image_height != 0 ? source->image_height : source->height;
-  if (w == 0 || h == 0)
-    return;
-  if (g_capture.buffer) {
-    g_capture.buffer->unmap();
-    g_capture.buffer.reset();
-    g_capture.mapped = nullptr;
+  readback.Reset();
+  if (device == nullptr || texture == nullptr || w == 0 || h == 0)
+    return false;
+  readback.row_bytes = AlignUp(w * 4, kReadbackRowAlignment);
+  readback.buffer = device->createBuffer(
+      RenderBufferDesc::ReadbackBuffer(uint64_t(readback.row_bytes) * h));
+  if (!readback.buffer)
+    return false;
+  readback.mapped = static_cast<uint8_t*>(readback.buffer->map());
+  if (readback.mapped == nullptr) {
+    readback.buffer.reset();
+    return false;
   }
-  g_capture.row_bytes = AlignUp(w * 4, kReadbackRowAlignment);
-  g_capture.buffer = device->createBuffer(
-      RenderBufferDesc::ReadbackBuffer(uint64_t(g_capture.row_bytes) * h));
-  if (!g_capture.buffer)
-    return;
-  g_capture.mapped = static_cast<uint8_t*>(g_capture.buffer->map());
-  if (g_capture.mapped == nullptr) {
-    g_capture.buffer.reset();
-    return;
-  }
-  g_capture.width = w;
-  g_capture.height = h;
-  Transition(commands, source->texture.get(), source->layout, RenderBarrierStage::COPY,
+  readback.width = w;
+  readback.height = h;
+  Transition(commands, texture, layout, RenderBarrierStage::COPY,
              RenderTextureLayout::COPY_SOURCE);
   commands->copyTextureRegion(
-      RenderTextureCopyLocation::PlacedFootprint(g_capture.buffer.get(), kColorFormat, w, h, 1,
-                                                 g_capture.row_bytes / 4),
-      RenderTextureCopyLocation::Subresource(source->texture.get()), 0, 0, 0, nullptr);
+      RenderTextureCopyLocation::PlacedFootprint(readback.buffer.get(), kColorFormat, w, h, 1,
+                                                 readback.row_bytes / 4),
+      RenderTextureCopyLocation::Subresource(texture), 0, 0, 0, nullptr);
+  return true;
+}
+
+void RecordPresentCapture(RenderCommandList* commands, ResolvedTexture* source) {
+  g_capture.ui.Reset();
+  if (g_layers.snapped && g_layers.screen != nullptr && g_layers.ui) {
+    RenderTexture* ui = g_layers.ui.get();
+    RenderTextureLayout* ui_layout = &g_layers.ui_layout;
+    if (g_layers.samples > 1) {
+      Transition(commands, g_layers.ui.get(), g_layers.ui_layout, RenderBarrierStage::COPY,
+                 RenderTextureLayout::RESOLVE_SOURCE);
+      Transition(commands, g_layers.ui_single.get(), g_layers.ui_single_layout,
+                 RenderBarrierStage::COPY, RenderTextureLayout::RESOLVE_DEST);
+      commands->resolveTexture(g_layers.ui_single.get(), g_layers.ui.get());
+      ui = g_layers.ui_single.get();
+      ui_layout = &g_layers.ui_single_layout;
+    }
+    if (RecordReadback(commands, g_layers.game.get(), g_layers.game_layout, g_layers.width,
+                       g_layers.height, g_capture.base) &&
+        RecordReadback(commands, ui, *ui_layout, g_layers.width, g_layers.height,
+                       g_capture.ui)) {
+      g_capture.pending = true;
+      g_capture.frame = g_frame;
+      return;
+    }
+    g_capture.ui.Reset();
+  }
+  const uint32_t w = source->image_width != 0 ? source->image_width : source->width;
+  const uint32_t h = source->image_height != 0 ? source->image_height : source->height;
+  if (!RecordReadback(commands, source->texture.get(), source->layout, w, h, g_capture.base))
+    return;
   Transition(commands, source->texture.get(), source->layout, RenderBarrierStage::GRAPHICS,
              RenderTextureLayout::SHADER_READ);
   g_capture.pending = true;
@@ -3453,6 +3634,15 @@ void RecordPresentCapture(RenderCommandList* commands, ResolvedTexture* source) 
 }
 
 bool FramePreparePresent(RenderCommandList* commands) {
+  // Whatever path this takes, the next frame snaps its own layers.
+  struct LayerFrameEnd {
+    ~LayerFrameEnd() {
+      g_layers.snapped = false;
+      g_layers.draw = false;
+      g_layers.screen = nullptr;
+      g_layers.guest_framebuffer = nullptr;
+    }
+  } layer_frame_end;
   ++g_frame;
   ReadbackSettle(g_frame);
   ResolvedTexture* source = g_present_texture;
@@ -3489,8 +3679,13 @@ bool FramePreparePresent(RenderCommandList* commands) {
   // pass around a barrier issued inside one.
   Transition(commands, source->texture.get(), source->layout, RenderBarrierStage::GRAPHICS,
              RenderTextureLayout::SHADER_READ);
-  if (!g_capture.pending && g_capture.requested.exchange(false))
+  // A request arms the frame about to begin; its own end takes the readbacks.
+  if (g_layers.armed) {
     RecordPresentCapture(commands, source);
+    g_layers.armed = false;
+  } else if (!g_capture.pending && g_capture.requested.exchange(false)) {
+    g_layers.armed = true;
+  }
 
   const bool linear = !NativeRenderPixelatedScaling();
   if (g_blit.bound_texture != source->texture.get() || g_blit.bound_linear != linear) {
@@ -3548,16 +3743,25 @@ void FramePresentGuestImage(RenderCommandList* commands, uint32_t width, uint32_
 void RequestPresentCapture() { g_capture.requested.store(true); }
 
 bool TakePresentCapture(std::vector<uint8_t>& rgba, int& width, int& height) {
+  std::vector<uint8_t> ui;
+  return TakePresentCaptureLayers(rgba, width, height, ui);
+}
+
+bool TakePresentCaptureLayers(std::vector<uint8_t>& rgba, int& width, int& height,
+                              std::vector<uint8_t>& ui_rgba) {
   if (!g_capture.pending || !PlumeFrameRetired(g_capture.frame))
     return false;
   g_capture.pending = false;
-  if (!g_capture.mapped)
+  ui_rgba.clear();
+  if (!g_capture.base.mapped) {
+    g_capture.ui.Reset();
     return false;
-  const uint32_t w = g_capture.width;
-  const uint32_t h = g_capture.height;
+  }
+  const uint32_t w = g_capture.base.width;
+  const uint32_t h = g_capture.base.height;
   rgba.resize(size_t(w) * h * 4);
   for (uint32_t y = 0; y < h; ++y) {
-    const uint8_t* in = g_capture.mapped + size_t(y) * g_capture.row_bytes;
+    const uint8_t* in = g_capture.base.mapped + size_t(y) * g_capture.base.row_bytes;
     uint8_t* out = rgba.data() + size_t(y) * w * 4;
     for (uint32_t x = 0; x < w; ++x) {
       out[x * 4 + 0] = in[x * 4 + 2];
@@ -3566,12 +3770,39 @@ bool TakePresentCapture(std::vector<uint8_t>& rgba, int& width, int& height) {
       out[x * 4 + 3] = 255;
     }
   }
+  // The layer is premultiplied; PNG and canvas want straight alpha. Additive
+  // light over nothing has colour but no coverage, so its brightest channel
+  // stands in for the coverage it lacks.
+  bool any_ui = false;
+  if (g_capture.ui.mapped && g_capture.ui.width == w && g_capture.ui.height == h) {
+    ui_rgba.resize(size_t(w) * h * 4);
+    for (uint32_t y = 0; y < h; ++y) {
+      const uint8_t* in = g_capture.ui.mapped + size_t(y) * g_capture.ui.row_bytes;
+      uint8_t* out = ui_rgba.data() + size_t(y) * w * 4;
+      for (uint32_t x = 0; x < w; ++x) {
+        const uint32_t r = in[x * 4 + 2];
+        const uint32_t g = in[x * 4 + 1];
+        const uint32_t b = in[x * 4 + 0];
+        const uint32_t a = std::max({uint32_t(in[x * 4 + 3]), r, g, b});
+        if (a == 0) {
+          std::memset(out + x * 4, 0, 4);
+          continue;
+        }
+        any_ui = true;
+        out[x * 4 + 0] = uint8_t((r * 255 + a / 2) / a);
+        out[x * 4 + 1] = uint8_t((g * 255 + a / 2) / a);
+        out[x * 4 + 2] = uint8_t((b * 255 + a / 2) / a);
+        out[x * 4 + 3] = uint8_t(a);
+      }
+    }
+  }
+  if (!any_ui)
+    ui_rgba.clear();
   width = int(w);
   height = int(h);
-  // The one-off buffer is not kept: a capture is rare.
-  g_capture.buffer->unmap();
-  g_capture.buffer.reset();
-  g_capture.mapped = nullptr;
+  // The one-off buffers are not kept: a capture is rare.
+  g_capture.base.Reset();
+  g_capture.ui.Reset();
   return true;
 }
 
@@ -3584,8 +3815,14 @@ void ShutdownFrameTargets() {
   // fault the guest on memory nothing is watching any more.
   ReadbackForgetAll();
   g_capture.pending = false;
-  g_capture.mapped = nullptr;
-  g_capture.buffer.reset();
+  g_capture.base.Reset();
+  g_capture.ui.Reset();
+  g_layers.armed = false;
+  g_layers.snapped = false;
+  g_layers.draw = false;
+  g_layers.screen = nullptr;
+  g_layers.guest_framebuffer = nullptr;
+  LayerCaptureRelease(false);
   for (auto& resolved : g_resolved) {
     if (resolved->readback && resolved->readback_mapped != nullptr) {
       resolved->readback->unmap();

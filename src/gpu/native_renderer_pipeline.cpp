@@ -631,6 +631,13 @@ struct GuestPipeline {
   // The blend reads the guest's constant, and kBlendFactorAlphaSplat when its
   // colour half reads only the constant's alpha (see BlendFactorUse).
   uint8_t blend_factor_use = 0;
+
+  // Kept so the companion capture can build its UI layer variant on demand.
+  std::vector<RenderInputElement> elements;
+  RenderGraphicsPipelineDesc desc;
+  bool has_desc = false;
+  mutable std::unique_ptr<RenderPipeline> ui_pipeline;
+  mutable bool ui_failed = false;
 };
 
 namespace {
@@ -765,6 +772,36 @@ RenderPipelineLayout* GuestPipelineLayout() { return g_layout.get(); }
 
 const RenderPipeline* GuestPipelineObject(const GuestPipeline* pipeline) {
   return pipeline ? pipeline->pipeline.get() : nullptr;
+}
+
+const RenderPipeline* GuestPipelineUiLayerObject(const GuestPipeline* pipeline) {
+  if (pipeline == nullptr || !pipeline->has_desc || pipeline->ui_failed)
+    return nullptr;
+  if (pipeline->ui_pipeline)
+    return pipeline->ui_pipeline.get();
+  RenderDevice* device = PlumeDevice();
+  if (device == nullptr)
+    return nullptr;
+  // Colour as the guest blends it; alpha accumulates coverage so the layer
+  // composites as ui.rgb + game.rgb * (1 - ui.a). A draw that keeps the
+  // destination whole (additive) covers nothing.
+  RenderGraphicsPipelineDesc desc = pipeline->desc;
+  RenderBlendDesc& blend = desc.renderTargetBlend[0];
+  blend.renderTargetWriteMask |= uint8_t(RenderColorWriteEnable::ALPHA);
+  if (blend.blendEnabled) {
+    const bool keeps_destination =
+        blend.dstBlend == RenderBlend::ONE && blend.blendOp == RenderBlendOperation::ADD;
+    blend.blendOpAlpha = RenderBlendOperation::ADD;
+    blend.srcBlendAlpha = keeps_destination ? RenderBlend::ZERO : RenderBlend::ONE;
+    blend.dstBlendAlpha = keeps_destination ? RenderBlend::ONE : RenderBlend::INV_SRC_ALPHA;
+  }
+  pipeline->ui_pipeline = device->createGraphicsPipeline(desc);
+  if (!pipeline->ui_pipeline) {
+    pipeline->ui_failed = true;
+    return nullptr;
+  }
+  PlumeNotePipelineCreated();
+  return pipeline->ui_pipeline.get();
 }
 
 bool GuestPipelineUsesDynamicStencilRef(const GuestPipeline* pipeline) {
@@ -1115,8 +1152,9 @@ const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
   desc.pixelShader = pixel_shader;
   desc.inputSlots = pipeline->slots;
   desc.inputSlotsCount = pipeline->slot_count;
-  desc.inputElements = elements.data();
-  desc.inputElementsCount = uint32_t(elements.size());
+  pipeline->elements = std::move(elements);
+  desc.inputElements = pipeline->elements.data();
+  desc.inputElementsCount = uint32_t(pipeline->elements.size());
   desc.primitiveTopology = point_expand ? RenderPrimitiveTopology::TRIANGLE_STRIP : topology;
 
   if (request.has_color_target) {
@@ -1223,12 +1261,14 @@ const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
     return nullptr;
   }
   PlumeNotePipelineCreated();
+  pipeline->desc = desc;
+  pipeline->has_desc = request.has_color_target;
 
   REXLOG_DEBUG(
       "native_renderer: pipeline #{} vs={} ps={} decl {:016X} topology {} over {} input "
       "element(s), {} stream(s){}",
       g_pipelines.size(), request.vertex_slot, request.pixel_slot, key.declaration_identity,
-      request.primitive_type, elements.size(), pipeline->slot_count,
+      request.primitive_type, pipeline->elements.size(), pipeline->slot_count,
       pipeline->uses_null_slot ? ", one of them the missing-attribute stream" : "");
 
   g_pipelines.push_back(std::move(pipeline));

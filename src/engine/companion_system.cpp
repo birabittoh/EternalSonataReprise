@@ -1077,7 +1077,8 @@ void Subscribe(rex::system::ModRegistry* reg) {
   });
 }
 
-// Capture: the guest image the present blit samples, one GPU readback per request.
+// Capture: the guest image the present blit samples, one GPU readback per request,
+// split into the game image and a UI layer when the frame drew UI over a world.
 // The dialog's text from the [settings] table, in the interface language.
 rcomp::rexglue::Strings LocalizedStrings() {
   auto t = [](const char* key) { return std::string(Tr("settings", key)); };
@@ -1112,7 +1113,7 @@ rcomp::rexglue::Strings LocalizedStrings() {
 }
 
 bool CaptureNative(rex::Runtime* runtime, rcomp::rexglue::CapturedFrame& out,
-                   std::vector<uint8_t>& pixels) {
+                   std::vector<uint8_t>& pixels, std::vector<uint8_t>& ui) {
   // Only the full image is offered; the pack advertises just that.
   if (out.variant != "full") return false;
   // An emulated Xenos backend has a graphics system and a presenter of its own.
@@ -1123,11 +1124,12 @@ bool CaptureNative(rex::Runtime* runtime, rcomp::rexglue::CapturedFrame& out,
   if (out.fresh) RequestPresentCapture();
   int w = 0;
   int h = 0;
-  if (!TakePresentCapture(pixels, w, h)) {
+  if (!TakePresentCaptureLayers(pixels, w, h, ui)) {
     out.retry = true;
     return false;
   }
   out.rgba = pixels.data();
+  out.ui_rgba = ui.empty() ? nullptr : ui.data();
   out.width = w;
   out.height = h;
   out.stride = w * 4;
@@ -1162,8 +1164,9 @@ void BindCompanionSystem(rex::Runtime* runtime, rex::ui::ImGuiDrawer* drawer,
     else REXLOG_DEBUG("[companion] {}", msg);
   };
   auto pixels = std::make_shared<std::vector<uint8_t>>();
-  o.capture = [runtime, pixels](rcomp::rexglue::CapturedFrame& out) {
-    return CaptureNative(runtime, out, *pixels);
+  auto ui = std::make_shared<std::vector<uint8_t>>();
+  o.capture = [runtime, pixels, ui](rcomp::rexglue::CapturedFrame& out) {
+    return CaptureNative(runtime, out, *pixels, *ui);
   };
   g->companion = std::make_unique<rcomp::rexglue::Companion>(std::move(o));
   g->companion->OnCreateDialogs(drawer);

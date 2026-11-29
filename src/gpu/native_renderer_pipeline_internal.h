@@ -73,6 +73,9 @@ inline constexpr uint32_t kTextureSlots = 16;
 // entries the layout actually references; a draw binds a vertex buffer view for
 // each used stream and a zero buffer for kNullInputSlot when `uses_null_slot`.
 const plume::RenderPipeline* GuestPipelineObject(const GuestPipeline* pipeline);
+// The same pipeline drawing into the companion capture's UI layer. Null if it
+// cannot be built.
+const plume::RenderPipeline* GuestPipelineUiLayerObject(const GuestPipeline* pipeline);
 const plume::RenderInputSlot* GuestPipelineInputSlots(const GuestPipeline* pipeline,
                                                       uint32_t* count);
 bool GuestPipelineUsesNullSlot(const GuestPipeline* pipeline);

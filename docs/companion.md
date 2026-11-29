@@ -84,7 +84,10 @@ the game logs a warning (`server ignored unknown ids`).
 * Native achievement unlock state (ids 1 to 22). Achievements added by mods are
   not sent.
 * Screenshots: the game image only, never the pairing dialog or other overlays,
-  downscaled to at most 960 px on the long edge and about 120 KiB as JPEG. They
+  downscaled to at most 960 px on the long edge and about 120 KiB as JPEG. When
+  the frame drew menus or text over a 3D scene, the scene goes up as the JPEG
+  and the menus as a separate transparent PNG of at most 200 KiB, so the app
+  can show the shot with or without them. They
   are taken when you press the bind, when a native achievement unlocks, and
   for three milestones: finishing the game, starting an Encore and collecting all
   piano pieces. Loading a save never triggers one.
@@ -112,9 +115,23 @@ exe does not export the client's API.
 one in the Companion repository's `docs/mapping.md`; the per second poll, the
 ten per second position sample and the event handlers run on the guest frame tick, and the battle outcome edge
 detector runs every frame. Screenshots use `RequestPresentCapture` in
-`native_renderer_frame.cpp`: one GPU readback of the guest image the present
-blit samples (before the host overlays), picked up a few frames later.
+`native_renderer_frame.cpp`: a request arms the next frame, and its end reads
+back the guest image the present blit samples (before the host overlays),
+picked up a few frames later by `TakePresentCaptureLayers`.
+
+On that frame the UI is split from the world. The first draw after the scene
+marker into the window sized layer that is not itself world (screen
+composite, scene sprite, self composite and screen image draws are) copies
+that layer out as the game image. Every later draw into the same target is
+drawn a second time into a transparent image of the same size, with its own
+depth, through a pipeline variant that keeps the guest's colour blend and
+accumulates coverage in alpha (ONE, INV_SRC_ALPHA, or nothing for additive
+draws). The result is premultiplied, so `TakePresentCaptureLayers` turns it
+into straight alpha for the PNG; additive glow over nothing gets its
+brightest channel as coverage, which is close but not exact, and multiply
+blends are approximate. A frame with no marker (a full screen menu) or no UI
+draw after it uploads only the presented image, with no layer.
 
 Screenshot variants: only `full` (the guest image without host overlays) is
-produced. The game answers the app's `party` request (members, levels, HP) from
+produced; the UI layer makes a `no_ui` variant unnecessary here. The game answers the app's `party` request (members, levels, HP) from
 a snapshot refreshed once per second.

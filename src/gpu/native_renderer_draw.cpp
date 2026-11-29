@@ -3075,6 +3075,22 @@ bool RecordGuestDraw(const GuestDrawCall& call) {
     } else {
       commands->drawInstanced(draw_count, 1, 0, 0);
     }
+
+    if (FrameUiLayerBegin(commands)) {
+      if (const RenderPipeline* ui_pipeline =
+              GuestPipelineUiLayerObject(call.pipeline)) {
+        commands->setPipeline(ui_pipeline);
+        if (point_list) {
+          commands->drawInstanced(4, draw_count, 0, 0);
+        } else if (indexed) {
+          commands->drawIndexedInstanced(index_count, 1, 0, call.indexed ? call.base_vertex : 0, 0);
+        } else {
+          commands->drawInstanced(draw_count, 1, 0, 0);
+        }
+        commands->setPipeline(GuestPipelineObject(call.pipeline));
+      }
+      FrameUiLayerEnd(commands);
+    }
   }
 
   ++g_draws_issued;
