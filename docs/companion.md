@@ -13,8 +13,7 @@ link.
 
 ## Pairing
 
-1. Press `F11` (or open the F4 settings, General tab, and press "Companion
-   pairing") and press Pair.
+1. Press `F11` (or open the F4 settings and press "Companion app" at the bottom) and press Pair.
 2. Scan the QR code with your phone, or open the link shown. On Android the
    dialog has an "Open link" button, since the browser is on the same device.
 3. The dialog then shows the paired account, the server state and the last sync.
@@ -37,7 +36,7 @@ limited to one every 5 seconds, automatic ones to one every 30 seconds.
 | `companion_enabled` | on | Turns the integration off completely (restart to apply). Even when on, nothing is sent until paired. |
 | `companion_server_url` | `https://es.birabittoh.duckdns.org` | Server to pair with (restart to apply). `http://` URLs work for local testing. |
 
-Both are in the F4 settings, General tab, and saved in `settings.toml`.
+Neither is shown in the F4 settings; set them in `settings.toml` or on the command line.
 
 ## Files
 
