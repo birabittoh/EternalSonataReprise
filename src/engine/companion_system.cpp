@@ -36,6 +36,8 @@
 #include <rcomp/rcomp.h>
 #include <rcomp/rexglue.h>
 
+#include "area_names.generated.h"
+#include "companion_seed.h"
 #include "eternalsonata_achievement_api.h"
 #include "eternalsonata_battle_api.h"
 #include "eternalsonata_cutscene_api.h"
@@ -121,95 +123,19 @@ constexpr int kFsmEnding = ETERNALSONATA_BATTLE_FSM_ENDING;
 // that turns up inside this window is adopted without a screenshot.
 constexpr auto kLoadWindow = std::chrono::seconds(4);
 
+// Stats the integration counts itself; seeded from the server on a new install.
+const std::vector<std::string> kCounted = {
+    "areas_visited", "cutscenes_watched", "saves_made",       "battles_started", "battles_won",
+    "battles_lost",  "battles_fled",      "enemies_defeated", "party_knockouts", "criticals",
+    "parries",       "harmony_chains",    "counterattacks",   "items_used",      "photos_taken",
+    "photos_developed"};
+
 int64_t NowUnix() { return static_cast<int64_t>(std::time(nullptr)); }
 
 // Persisted state -------------------------------------------------------------
 
-struct Json {
-  enum Kind { kNone, kNum, kStr, kObj, kArr } kind = kNone;
-  int64_t num = 0;
-  std::string str;
-  std::map<std::string, Json> obj;
-  std::vector<Json> arr;
-};
-
-// A forgiving parser for the file this module writes; anything else yields kNone.
-struct JsonParser {
-  const std::string& s;
-  size_t i = 0;
-  void Ws() {
-    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
-  }
-  bool Str(std::string& out) {
-    if (i >= s.size() || s[i] != '"') return false;
-    ++i;
-    out.clear();
-    while (i < s.size() && s[i] != '"') {
-      if (s[i] == '\\' && i + 1 < s.size()) {
-        ++i;
-        out += s[i] == 'n' ? '\n' : s[i];
-      } else {
-        out += s[i];
-      }
-      ++i;
-    }
-    if (i >= s.size()) return false;
-    ++i;
-    return true;
-  }
-  bool Value(Json& v, int depth = 0) {
-    Ws();
-    if (i >= s.size() || depth > 8) return false;
-    if (s[i] == '"') {
-      v.kind = Json::kStr;
-      return Str(v.str);
-    }
-    if (s[i] == '{') {
-      v.kind = Json::kObj;
-      ++i;
-      Ws();
-      if (i < s.size() && s[i] == '}') return ++i, true;
-      for (;;) {
-        Ws();
-        std::string k;
-        if (!Str(k)) return false;
-        Ws();
-        if (i >= s.size() || s[i++] != ':') return false;
-        if (!Value(v.obj[k], depth + 1)) return false;
-        Ws();
-        if (i < s.size() && s[i] == ',') {
-          ++i;
-          continue;
-        }
-        if (i < s.size() && s[i] == '}') return ++i, true;
-        return false;
-      }
-    }
-    if (s[i] == '[') {
-      v.kind = Json::kArr;
-      ++i;
-      Ws();
-      if (i < s.size() && s[i] == ']') return ++i, true;
-      for (;;) {
-        v.arr.emplace_back();
-        if (!Value(v.arr.back(), depth + 1)) return false;
-        Ws();
-        if (i < s.size() && s[i] == ',') {
-          ++i;
-          continue;
-        }
-        if (i < s.size() && s[i] == ']') return ++i, true;
-        return false;
-      }
-    }
-    char* end = nullptr;
-    v.kind = Json::kNum;
-    v.num = std::strtoll(s.c_str() + i, &end, 10);
-    if (end == s.c_str() + i) return false;
-    i = static_cast<size_t>(end - s.c_str());
-    return true;
-  }
-};
+using companion::Json;
+using companion::JsonParser;
 
 std::string Escape(const std::string& in) {
   std::string out;
@@ -231,6 +157,7 @@ struct State {
   std::map<std::string, int64_t> latched;
   std::map<std::string, int64_t> counters;
   std::map<std::string, int64_t> maxes;
+  std::map<std::string, int64_t> area_time;  // "<first|encore>/<slug>" -> seconds
   std::set<std::string> areas;
   bool dirty = false;
   Clock::time_point last_save{};
@@ -252,11 +179,27 @@ struct State {
   int64_t last_play_time = -1;
   Clock::time_point play_time_moved{};
   std::string party_json = "{\"members\":[]}";
+
+  // Area time: the slug of the current area and the fraction of a second owed.
+  std::string area_slug;
+  double area_acc = 0;
+  Clock::time_point last_tick{};
+  int cur_encore = 0;
+
+  // Server seeding. Counted stats are held back until the server state has
+  // been merged, so a fresh install cannot overwrite the server with zeros.
+  bool seed_pending = true;
+  bool fetch_requested = false;
+  Clock::time_point next_fetch{};
+  int last_ignored[3] = {0, 0, 0};
 };
 
 State* g = nullptr;
 std::atomic<bool> g_poll_now{false};
 std::atomic<bool> g_save_loaded{false};
+// Fetch results from the client's worker thread: -1 none yet, 0 failed, 1 ok.
+std::atomic<int> g_fetch_state{-1};
+std::atomic<int> g_fetch_catalogue{-1};
 
 bool InLoadWindow() { return Clock::now() < g->load_until; }
 
@@ -282,6 +225,8 @@ void Save(bool force) {
   dump("counters", g->counters);
   o << ',';
   dump("maxes", g->maxes);
+  o << ',';
+  dump("area_time", g->area_time);
   o << ",\"areas\":[";
   bool first = true;
   for (const auto& a : g->areas) {
@@ -318,6 +263,7 @@ void Load() {
   read("latched", g->latched);
   read("counters", g->counters);
   read("maxes", g->maxes);
+  read("area_time", g->area_time);
   auto it = root.obj.find("areas");
   if (it != root.obj.end() && it->second.kind == Json::kArr)
     for (const auto& a : it->second.arr)
@@ -359,20 +305,75 @@ void Count(const std::string& id, int64_t delta = 1) {
   int64_t& v = g->counters[id];
   v += delta;
   g->dirty = true;
-  rcomp_set_stat_i64(id.c_str(), v);
+  if (!g->seed_pending) rcomp_set_stat_i64(id.c_str(), v);
 }
 
 void PublishCounters() {
-  static const char* kCounted[] = {
-      "areas_visited", "cutscenes_watched", "saves_made",    "battles_started",   "battles_won",
-      "battles_lost",  "battles_fled",      "enemies_defeated", "party_knockouts", "criticals",
-      "parries",       "harmony_chains",    "counterattacks", "items_used",        "photos_taken",
-      "photos_developed"};
-  rcomp_set_stat_i64("areas_visited", static_cast<int64_t>(g->areas.size()));
-  for (const char* id : kCounted)
-    if (std::strcmp(id, "areas_visited") != 0) rcomp_set_stat_i64(id, g->counters[id]);
   const int64_t won = g->counters["battles_won"];
   Counter("battles_won_100", std::min<int64_t>(won, 100), 100);
+  if (g->seed_pending) return;
+  // The server's own count is a floor: the local id set starts empty on a new PC.
+  rcomp_set_stat_i64("areas_visited",
+                     std::max<int64_t>(static_cast<int64_t>(g->areas.size()), g->counters["areas_visited"]));
+  for (const auto& id : kCounted)
+    if (id != "areas_visited") rcomp_set_stat_i64(id.c_str(), g->counters[id]);
+}
+
+// Hands every persisted value to the client. g->mu held.
+void ReplayPersisted() {
+  for (const auto& [id, at] : g->latched) rcomp_set_milestone(id.c_str(), 1, 0);
+  if (!g->seed_pending) {
+    for (const auto& [id, v] : g->counters)
+      if (id != "areas_visited") rcomp_set_stat_i64(id.c_str(), v);
+    for (const auto& [key, v] : g->area_time)
+      rcomp_set_stat_breakdown("area_time", key.c_str(), static_cast<double>(v));
+  }
+  PublishCounters();
+}
+
+// Area key for the time breakdown: through the English table by cfdata id, else
+// by slugifying the name; only slugs the pack labels are ever sent.
+const std::set<std::string>& KnownAreaSlugs() {
+  static const std::set<std::string> known = [] {
+    std::set<std::string> out;
+    for (const auto* table : {&AreaNameTable(), &Ps3AreaNameTable()})
+      for (const auto& [id, name] : *table)
+        if (name[0]) out.insert(companion::AreaSlug(name));
+    return out;
+  }();
+  return known;
+}
+
+std::string SlugForArea(std::string id, const std::string& name) {
+  for (char& c : id) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const char* known = nullptr;
+  for (const auto* table : {&AreaNameTable(), &Ps3AreaNameTable()}) {
+    auto it = table->find(id);
+    if (it != table->end() && it->second[0]) {
+      known = it->second;
+      break;
+    }
+  }
+  const std::string slug = companion::AreaSlug(known ? known : name);
+  return KnownAreaSlugs().count(slug) ? slug : std::string();
+}
+
+// Every frame: whole seconds of gameplay go to the current area. g->mu held.
+void AccumulateAreaTime() {
+  const auto now = Clock::now();
+  const double dt = g->last_tick == Clock::time_point{}
+                        ? 0.0
+                        : std::min(std::chrono::duration<double>(now - g->last_tick).count(), 1.0);
+  g->last_tick = now;
+  if (g->playing != 1 || g->area_slug.empty()) return;
+  g->area_acc += dt;
+  if (g->area_acc < 1.0) return;
+  const int64_t whole = static_cast<int64_t>(g->area_acc);
+  g->area_acc -= static_cast<double>(whole);
+  const std::string key = std::string(g->cur_encore > 0 ? "encore/" : "first/") + g->area_slug;
+  g->area_time[key] += whole;
+  g->dirty = true;
+  if (!g->seed_pending) rcomp_add_stat_breakdown("area_time", key.c_str(), static_cast<double>(whole));
 }
 
 std::string ChapterTitle(int chapter) {
@@ -442,8 +443,66 @@ void UpdatePartySnapshot(bool party_ok) {
   g->party_json = o.str();
 }
 
+// Pulls the catalogue and the server state once paired and merges the state
+// into the local counters. g->mu held, once per second.
+void SyncWithServer() {
+  if (!rcomp_is_paired()) {
+    g->seed_pending = true;
+    g->fetch_requested = false;
+    g_fetch_state = -1;
+    g_fetch_catalogue = -1;
+    return;
+  }
+  const auto now = Clock::now();
+  if (g->seed_pending && !g->fetch_requested && now >= g->next_fetch) {
+    g_fetch_state = -1;
+    g_fetch_catalogue = -1;
+    g->next_fetch = now + std::chrono::seconds(10);
+    g->fetch_requested = rcomp_fetch_catalogue() == RCOMP_OK && rcomp_fetch_server_state() == RCOMP_OK;
+  }
+  if (g_fetch_catalogue.exchange(-1) == 1) {
+    char version[64] = {};
+    rcomp_get_catalogue_version(version, sizeof(version));
+    REXLOG_INFO("[companion] catalogue version {}", version);
+  }
+  const int state = g_fetch_state.exchange(-1);
+  if (state == 0) g->fetch_requested = false;  // retried after next_fetch
+  if (state != 1) return;
+  size_t need = 0;
+  rcomp_get_server_state_json(nullptr, 0, &need);
+  std::string json(need, '\0');
+  if (need == 0 || rcomp_get_server_state_json(json.data(), json.size(), &need) != RCOMP_OK) {
+    g->fetch_requested = false;
+    return;
+  }
+  json.resize(std::strlen(json.c_str()));
+  const auto r = companion::SeedFromServerState(json, kCounted, g->latched, g->counters, g->maxes,
+                                                g->area_time);
+  if (!r.ok) {
+    g->fetch_requested = false;
+    return;
+  }
+  g->seed_pending = false;
+  g->dirty = true;
+  ReplayPersisted();
+  REXLOG_INFO("[companion] server state merged: {} milestones, {} stats raised", r.milestones, r.stats);
+}
+
+// A non-zero count means the game sent an id the pack does not know. g->mu held.
+void CheckIgnored() {
+  int now[3] = {0, 0, 0};
+  if (rcomp_get_ignored(&now[0], &now[1], &now[2]) != RCOMP_OK) return;
+  if (std::memcmp(now, g->last_ignored, sizeof(now)) == 0) return;
+  std::memcpy(g->last_ignored, now, sizeof(now));
+  if (now[0] || now[1] || now[2])
+    REXLOG_WARN("[companion] server ignored unknown ids: {} milestones, {} stats, {} achievements", now[0],
+                now[1], now[2]);
+}
+
 // The once per second reads (all plain guest memory reads). g->mu held.
 void Poll() {
+  SyncWithServer();
+  CheckIgnored();
   const int scenario = EternalSonataGetScenarioCounter();
   const bool party_ok = EternalSonataIsPartyAvailable() > 0;
   const bool available = scenario >= 0 || party_ok;
@@ -460,6 +519,7 @@ void Poll() {
 
   const int chapter = scenario >= 0 ? scenario / 1000 : -1;
   const int encore = EternalSonataGetEncoreCount();
+  g->cur_encore = std::max(encore, 0);
   if (scenario >= 0) {
     rcomp_set_stat_i64("scenario", scenario);
     rcomp_set_stat_i64("chapter", chapter);
@@ -661,6 +721,7 @@ void Tick() {
   {
     std::lock_guard<std::mutex> lock(g->mu);
     BattleEdges();
+    AccumulateAreaTime();
     const auto now = Clock::now();
     if (g_poll_now.exchange(false) || now >= g->next_poll) {
       g->next_poll = now + std::chrono::seconds(1);
@@ -714,8 +775,9 @@ void Subscribe(rex::system::ModRegistry* reg) {
     const char* name = e->area_name;
     if (!name[0]) return;  // support and event areas keep the previous one
     g->area.assign(name, strnlen(name, sizeof(e->area_name)));
-    if (g->areas.insert(std::string(e->area_id, strnlen(e->area_id, sizeof(e->area_id)))).second)
-      g->dirty = true;
+    const std::string area_id(e->area_id, strnlen(e->area_id, sizeof(e->area_id)));
+    g->area_slug = SlugForArea(area_id, g->area);
+    if (g->areas.insert(area_id).second) g->dirty = true;
     g_poll_now = true;
   });
   on(ETERNALSONATA_BATTLE_EVENT_DOWN, [](const P& p) {
@@ -799,7 +861,8 @@ void BindCompanionSystem(rex::Runtime* runtime, rex::ui::ImGuiDrawer* drawer,
   o.game_version = ETERNALSONATA_VERSION[0] ? ETERNALSONATA_VERSION : "dev";
   o.platform = rex::system::ModState::HostPlatformId();
   o.data_dir = dir.string();
-  // The pack is the catalogue; custom (mod) achievements have unstable ids.
+  // The pack is authoritative: no runtime definitions, and mod achievements are
+  // never mirrored (the exe does not export rcomp_* to mods either).
   o.define_achievements = false;
   o.achievement_id_max = ETERNALSONATA_CUSTOM_ACHIEVEMENT_ID_MIN - 1;
   o.log = [](int level, const char* msg) {
@@ -817,10 +880,11 @@ void BindCompanionSystem(rex::Runtime* runtime, rex::ui::ImGuiDrawer* drawer,
   // Replay the persisted values so a restart does not blank them.
   {
     std::lock_guard<std::mutex> lock(g->mu);
-    for (const auto& [id, at] : g->latched) rcomp_set_milestone(id.c_str(), 1, 0);
-    for (const auto& [id, v] : g->counters) rcomp_set_stat_i64(id.c_str(), v);
-    PublishCounters();
+    ReplayPersisted();
   }
+  rcomp_set_fetch_callback(
+      [](void*, int what, int ok) { (what == 0 ? g_fetch_catalogue : g_fetch_state) = ok ? 1 : 0; },
+      nullptr);
   rcomp_set_request_handler(
       "party",
       [](void*, const char* id, const char*, const char*) {

@@ -47,17 +47,26 @@ Everything is under `<user data>/companion/`:
 * `spool/`: screenshots waiting to upload (at most 4).
 * `eternalsonata_counters.json`: milestones that are latched, counted stats
   (battles won, saves made, ...), the highest progress seen for counter
-  milestones and the set of areas visited.
+  milestones, the set of areas visited and the seconds spent in each area.
 
 Milestones are sticky: once done they stay done even if you load an older save,
-because the companion follows the player, not a save slot. Counted stats start
-at 0 when you first pair; history from before is not recoverable. Plain stats
-(play time, gold, levels, chapter) follow the save that is loaded.
+because the companion follows the player, not a save slot. Plain stats (play
+time, gold, levels, chapter) follow the save that is loaded.
+
+The server is the source of truth too. Once paired, the game fetches the
+catalogue and your stored state, and merges it into the counters file by
+maximum (nothing is ever lowered): on a new PC your milestones, counted stats
+and area times carry on from the server instead of restarting at 0. Counted
+stats are not sent until that merge has happened. History from before your
+first pairing is not recoverable. If the server reports ids it does not know,
+the game logs a warning (`server ignored unknown ids`).
 
 ## What is sent
 
 * Your progress: milestone and stat values by id, the game version and the
   platform (`win-amd64`, `linux-amd64`, `android-arm64`, ...).
+* Seconds spent in each area while playing (not in menus, pause or loading),
+  split into first playthrough and Encore.
 * The current area name and a label such as `Forte Village (Chapter 1:
   Raindrops)`.
 * Native achievement unlock state (ids 1 to 22). Achievements added by mods are
@@ -73,23 +82,9 @@ No save files, no account credentials and no other files are sent.
 
 ## Mods
 
-The exe exports the client's C API (`rcomp_*`), so a mod can add its own
-milestones and stats without linking anything. Copy `rcomp.h` and
-`rcomp_mod_api.h` from `ext/recomp-companion/client/include/rcomp/` into the
-mod and resolve the entry points at run time:
-
-```cpp
-#include <rcomp/rcomp_mod_api.h>
-
-rcomp_mod_api api;
-if (rcomp_mod_resolve(&api) == 0) {  // nonzero: missing symbol or ABI mismatch
-  api.set_stat_i64("my_mod_kills", kills);
-}
-```
-
-Only ids the pack lists show up in the app, so a mod pairs with its own entry in
-the companion pack. The optional members of `rcomp_mod_api` (request handlers,
-screenshot variants, `set_playing`) are NULL when the game's client is older.
+Mods cannot report companion progress, by design: the companion's pack is the
+authoritative catalogue of the game, the game never sends definitions and the
+exe does not export the client's API.
 
 ## Implementation
 

@@ -598,10 +598,10 @@ endif()
 target_link_libraries(eternalsonata PRIVATE plume)
 
 # Companion app client (ext/recomp-companion): progress and screenshots for a
-# paired phone. Its rcomp_* symbols are exported from the game so mods can
-# resolve them (rcomp_mod_api.h). On Android there is no libcurl, so the
-# adapter's rex::net transport is what reaches the https server.
-set(RCOMP_EXPORT_SYMBOLS ON CACHE BOOL "" FORCE)
+# paired phone. The pack is authoritative, so rcomp_* is not exported to mods.
+# On Android there is no libcurl, so the adapter's rex::net transport is what
+# reaches the https server.
+set(RCOMP_EXPORT_SYMBOLS OFF CACHE BOOL "" FORCE)
 set(RCOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 if(NOT EXISTS "${CMAKE_SOURCE_DIR}/ext/recomp-companion/adapters/rexglue/CMakeLists.txt")
     message(FATAL_ERROR
