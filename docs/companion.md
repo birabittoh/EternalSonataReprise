@@ -70,8 +70,9 @@ the game logs a warning (`server ignored unknown ids`).
   split into first playthrough and Encore.
 * The current area name, a label such as `Forte Village (Chapter 1:
   Raindrops)`, and your position and facing on the current area's map (the
-  area id, the x and z of the party leader and which way they are turned),
-  updated at most once a second while you move or turn.
+  area id, the x and z of the party leader and which way they are turned).
+  It is sampled about ten times a second and sent live only while the map is
+  open in the app; otherwise it goes out with the regular sync.
 * Native achievement unlock state (ids 1 to 22). Achievements added by mods are
   not sent.
 * Screenshots: the game image only, never the pairing dialog or other overlays,
@@ -92,8 +93,8 @@ exe does not export the client's API.
 ## Implementation
 
 `src/engine/companion_system.cpp` owns the client. The id to API mapping is the
-one in the Companion repository's `docs/mapping.md`; the per second poll and
-the event handlers run on the guest frame tick, and the battle outcome edge
+one in the Companion repository's `docs/mapping.md`; the per second poll, the
+ten per second position sample and the event handlers run on the guest frame tick, and the battle outcome edge
 detector runs every frame. Screenshots use `RequestPresentCapture` in
 `native_renderer_frame.cpp`: one GPU readback of the guest image the present
 blit samples (before the host overlays), picked up a few frames later.

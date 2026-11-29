@@ -186,6 +186,7 @@ struct State {
   bool game_clear_check = true;
   Clock::time_point load_until{};
   Clock::time_point next_poll{};
+  Clock::time_point next_location{};
   int last_chapter = -1;
   int last_encore = 0;
   int playing = -1;
@@ -415,14 +416,16 @@ void UpdateLabel(bool playing, int chapter, int encore) {
   }
 }
 
-// Position and facing on the area map (cfdata id, world x/z, yaw). The poll
-// runs about once a second; a small move or turn threshold keeps idle jitter off
-// the wire while walking still shows up on the phone within a poll. Off the
+// Position and facing on the area map (cfdata id, world x/z, yaw). Sampled about
+// ten times a second; a small move or turn threshold keeps idle jitter out of
+// the client, which streams the newest sample only while the app shows the map. Off the
 // field (battle, menus, transitions) the last location stays; a new area with
 // no position yet goes out label only. g->mu held.
+constexpr std::chrono::milliseconds kLocationInterval{100};
+
 void UpdateLocation() {
-  constexpr float kMoveThreshold = 0.25f;
-  constexpr float kTurnThreshold = 15.0f * 3.14159265f / 180.0f;
+  constexpr float kMoveThreshold = 0.05f;
+  constexpr float kTurnThreshold = 3.0f * 3.14159265f / 180.0f;
   constexpr float kTwoPi = 6.2831853f;
   EternalSonataFieldPosition pos{};
   const bool field = EternalSonataGetFieldPosition(&pos) >= 0 && !g->area_id.empty();
@@ -782,7 +785,11 @@ void Tick() {
     const auto now = Clock::now();
     if (g_poll_now.exchange(false) || now >= g->next_poll) {
       g->next_poll = now + std::chrono::seconds(1);
+      g->next_location = now + kLocationInterval;
       Poll();
+    } else if (now >= g->next_location) {
+      g->next_location = now + kLocationInterval;
+      UpdateLocation();
     }
   }
   if (g->companion) {
