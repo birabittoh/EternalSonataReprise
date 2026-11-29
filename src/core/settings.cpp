@@ -821,9 +821,6 @@ class CuratedSettingsDialog : public rex::ui::ImGuiDialog {
         DrawFieldLeaderModelRow();
         DrawFieldActionModelRow();
         DrawCvarRow("discord_activity");
-        DrawCvarRow("companion_enabled");
-        DrawCvarRow("companion_server_url");
-        if (ImGui::Button("Companion pairing")) ToggleCompanionDialog();
         DrawCvarRow("show_start_screen");
         DrawStartScreenRow();
         ImGui::EndTabItem();
@@ -905,6 +902,9 @@ class CuratedSettingsDialog : public rex::ui::ImGuiDialog {
             imgui_drawer(), user_settings_path_, input_system_, "All Settings##rexdev");
       }
     }
+
+    ImGui::SameLine();
+    if (ImGui::Button(WithId(T("companion_app"), "companion_app"))) ToggleCompanionDialog();
 
     ImGui::End();
   }
