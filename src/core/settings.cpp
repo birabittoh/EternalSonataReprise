@@ -1,6 +1,7 @@
 // eternalsonata - ReXGlue Recompiled Project
 // See settings.h for details.
 
+#include "companion_system.h"
 #include "settings.h"
 
 #include "achievement_translation.h"
@@ -310,7 +311,7 @@ constexpr std::array kBasicCvarNames = {
     "party_tactical_time_multiplier", "party_action_time_multiplier",
     "enemy_action_time_multiplier",
     "save_row_portraits", "force_japanese_font", "skip_intro", "show_start_screen",
-    "discord_activity"};
+    "discord_activity", "companion_enabled", "companion_server_url"};
 
 // Steps for the multiplier rows. HP stops short of zero, the
 // same floor enemy_hp_multiplier has.
@@ -820,6 +821,9 @@ class CuratedSettingsDialog : public rex::ui::ImGuiDialog {
         DrawFieldLeaderModelRow();
         DrawFieldActionModelRow();
         DrawCvarRow("discord_activity");
+        DrawCvarRow("companion_enabled");
+        DrawCvarRow("companion_server_url");
+        if (ImGui::Button("Companion pairing")) ToggleCompanionDialog();
         DrawCvarRow("show_start_screen");
         DrawStartScreenRow();
         ImGui::EndTabItem();
