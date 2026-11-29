@@ -1770,6 +1770,12 @@ Things worth knowing before you use it:
 - To be notified of *any* unlock, including the title's own, use the SDK
   directly: `rex::system::kernel_state()->achievements().RegisterUnlockCallback()`.
 
+## Companion app milestones and stats
+
+The game exports the `rcomp_*` C API of the companion client, so a mod can feed
+its own milestones and stats to the paired phone without linking anything. See
+[companion.md](companion.md) for what is sent and how to resolve the functions.
+
 ## Patching static game text/data
 
 Item/enemy names, descriptions, and similar flavor text aren't loaded from
