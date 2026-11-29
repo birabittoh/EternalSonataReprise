@@ -78,8 +78,19 @@ std::vector<fs::path> PreparedCandidates() {
 #if REX_PLATFORM_ANDROID
   if (const char* internal_path = SDL_GetAndroidInternalStoragePath())
     push(fs::path(internal_path) / "assets");
-  if (const char* external_path = SDL_GetAndroidExternalStoragePath())
-    push(fs::path(external_path) / "assets");
+  if (const char* external_path = SDL_GetAndroidExternalStoragePath()) {
+    const fs::path external = fs::path(external_path) / "assets";
+    push(external);
+    // Players copy a desktop library's version folder, such as ps3-pal, in whole.
+    std::error_code ec;
+    if (!IsGameDirectory(external)) {
+      for (const auto& entry : fs::directory_iterator(external, ec)) {
+        std::error_code entry_ec;
+        if (entry.is_directory(entry_ec) && IsGameDirectory(entry.path()))
+          push(entry.path());
+      }
+    }
+  }
 #endif
   return dirs;
 }

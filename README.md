@@ -59,6 +59,17 @@ launcher settings, content preparation and save backups. Select your own Xbox
 separate copy without changing your dump. See [the integration guide](docs/recomplauncher.md)
 for supported formats, verification and the headless command.
 
+## Android
+
+On first launch, press **Select File** and pick an Xbox 360 or PS3 disc image
+(`.iso`) of any region. The game extracts it, and converts PS3 files, into the
+app's private storage, which file managers cannot browse.
+
+Game files you already extracted on a PC can be used: copy a version
+folder from the PC's `assets` folder (such as `ps3-pal`) into
+`/sdcard/Android/data/com.birabittoh.eternalsonata/files/assets/`,
+then restart the app.
+
 ## Troubleshooting
 
 ### Black screen before the window title appears
