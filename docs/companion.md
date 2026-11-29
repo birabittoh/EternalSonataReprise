@@ -14,8 +14,10 @@ link.
 ## Pairing
 
 1. Press `F11` (or open the F4 settings and press "Companion app" at the bottom) and press Pair.
-2. Scan the QR code with your phone, or open the link shown. On Android the
-   dialog has an "Open link" button, since the browser is on the same device.
+2. Scan the QR code with your phone, or press "Open in browser" to pair from a
+   browser on the same PC. On Android there is no QR code, only a full-width
+   "Open in browser" button, since the browser is on the same device. The raw
+   link is never shown.
 3. The dialog then shows the paired account, the server state and the last sync.
 
 ## Binds
@@ -66,8 +68,10 @@ the game logs a warning (`server ignored unknown ids`).
   platform (`win-amd64`, `linux-amd64`, `android-arm64`, ...).
 * Seconds spent in each area while playing (not in menus, pause or loading),
   split into first playthrough and Encore.
-* The current area name and a label such as `Forte Village (Chapter 1:
-  Raindrops)`.
+* The current area name, a label such as `Forte Village (Chapter 1:
+  Raindrops)`, and your position on the current area's map (the area id and
+  the x and z of the party leader), updated at most once a second while you
+  move.
 * Native achievement unlock state (ids 1 to 22). Achievements added by mods are
   not sent.
 * Screenshots: the game image only, never the pairing dialog or other overlays,

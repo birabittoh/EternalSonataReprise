@@ -171,6 +171,11 @@ struct State {
   std::string area;
   std::string last_label;
   std::string last_location_area;
+  std::string last_location_id;
+  std::string area_id;  // lowercase cfdata id of the current field area
+  float last_location_x = 0;
+  float last_location_z = 0;
+  bool last_location_placed = false;
   bool battle_active = false;
   bool outcome_seen = false;
   bool was_available = false;
@@ -404,8 +409,34 @@ void UpdateLabel(bool playing, int chapter, int encore) {
     g->last_label = label;
     rcomp_set_session_label(label.c_str());
   }
-  if (g->area != g->last_location_area) {
+}
+
+// Position on the area map (cfdata id, world x/z). The poll runs about once a
+// second, and the client only syncs when the value changes, so a small move
+// threshold keeps idle jitter off the wire. Off the field (battle, menus,
+// transitions) the last location stays; a new area with no position yet goes
+// out label only. g->mu held.
+void UpdateLocation() {
+  constexpr float kMoveThreshold = 1.0f;
+  EternalSonataFieldPosition pos{};
+  const bool field = EternalSonataGetFieldPosition(&pos) >= 0 && !g->area_id.empty();
+  const bool area_changed = g->area != g->last_location_area || g->area_id != g->last_location_id;
+  if (field) {
+    const float dx = pos.x - g->last_location_x;
+    const float dz = pos.z - g->last_location_z;
+    const bool placed = g->last_location_placed && g->area_id == g->last_location_id;
+    if (placed && dx * dx + dz * dz < kMoveThreshold * kMoveThreshold && g->area == g->last_location_area)
+      return;
+    g->last_location_placed = true;
+    g->last_location_x = pos.x;
+    g->last_location_z = pos.z;
     g->last_location_area = g->area;
+    g->last_location_id = g->area_id;
+    rcomp_set_location(g->area_id.c_str(), pos.x, pos.z, g->area.c_str());
+  } else if (area_changed) {
+    g->last_location_placed = false;
+    g->last_location_area = g->area;
+    g->last_location_id = g->area_id;
     rcomp_set_location("", 0, 0, g->area.c_str());
   }
 }
@@ -684,6 +715,7 @@ void Poll() {
   UpdateLabel(true, chapter < 0 ? 0 : chapter, encore < 0 ? 0 : encore);
   UpdatePartySnapshot(party_ok);
   UpdatePlaying(play_time);
+  UpdateLocation();
   Save(false);
 }
 
@@ -784,7 +816,10 @@ void Subscribe(rex::system::ModRegistry* reg) {
     const auto* e = As<EternalSonataOverworldEvent>(p);
     if (!e) return;
     const char* name = e->area_name;
-    if (!name[0]) return;  // support and event areas keep the previous one
+    std::string map_id(e->area_id, strnlen(e->area_id, sizeof(e->area_id)));
+    for (char& c : map_id) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (!map_id.empty()) g->area_id = map_id;  // the pin follows the area the player is in
+    if (!name[0]) return;  // support and event areas keep the previous label
     g->area.assign(name, strnlen(name, sizeof(e->area_name)));
     const std::string area_id(e->area_id, strnlen(e->area_id, sizeof(e->area_id)));
     g->area_slug = SlugForArea(area_id, g->area);
@@ -856,6 +891,7 @@ rcomp::rexglue::Strings LocalizedStrings() {
   s.pair = t("companion_pair");
   s.scan_hint = t("companion_scan_hint");
   s.expires_in = t("companion_expires_in");
+  s.open_hint = t("companion_open_hint");
   s.open_link = t("companion_open_link");
   s.unlocked = t("companion_unlocked");
   s.bind_screenshot = t("companion_bind_screenshot");
