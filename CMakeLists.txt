@@ -448,6 +448,7 @@ set(ETERNALSONATA_SOURCES
     src/engine/score_piece_marks.cpp
     src/engine/button_glyphs.cpp
     src/engine/achievement_system.cpp
+    src/engine/companion_system.cpp
     src/engine/item_system.cpp
     src/engine/equipment_system.cpp
     src/core/game_settings.cpp
@@ -595,6 +596,19 @@ if(NOT ANDROID)
 endif()
 
 target_link_libraries(eternalsonata PRIVATE plume)
+
+# Companion app client (ext/recomp-companion): progress and screenshots for a
+# paired phone. Its rcomp_* symbols are exported from the game so mods can
+# resolve them (rcomp_mod_api.h). On Android there is no libcurl, so the
+# adapter's rex::net transport is what reaches the https server.
+set(RCOMP_EXPORT_SYMBOLS ON CACHE BOOL "" FORCE)
+set(RCOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/ext/recomp-companion/adapters/rexglue/CMakeLists.txt")
+    message(FATAL_ERROR
+        "recomp-companion submodule is missing. Run: git submodule update --init --recursive")
+endif()
+add_subdirectory(ext/recomp-companion/adapters/rexglue "${CMAKE_BINARY_DIR}/recomp-companion")
+target_link_libraries(eternalsonata PRIVATE rcomp::rexglue)
 
 # libadrenotools loads a user supplied Vulkan driver (Turnip) in place of the
 # stock one, which on many Adreno phones stops short of what Plume needs. Its

@@ -30,6 +30,7 @@
 #include "achievement_translation.h"
 #include "achievements_menu.h"
 #include "button_glyphs.h"
+#include "companion_system.h"
 #include "battle_system.h"
 #include "enemy_system.h"
 #include "eternalsonata_asset_system.h"
@@ -520,6 +521,9 @@ class EternalsonataApp : public rex::ReXApp {
     // "unavailable" and publishes no event until this runs.
     eternalsonata::BindEquipmentSystem(runtime());
 
+    // Companion app mirror: reads the systems bound above, so it comes last.
+    eternalsonata::BindCompanionSystem(runtime(), imgui_drawer(), user_data_root());
+
     // The game's own Options settings for mods: src/eternalsonata_settings_api.h
     // answers "unavailable" and publishes no event until this runs.
     eternalsonata::BindGameSettings(runtime());
@@ -582,6 +586,7 @@ class EternalsonataApp : public rex::ReXApp {
   }
 
   void OnShutdown() override {
+    eternalsonata::ShutdownCompanionSystem();
     // Tear the host renderer down before the window goes away.
     eternalsonata::ShutdownPlumeBackend();
 #if REX_PLATFORM_ANDROID

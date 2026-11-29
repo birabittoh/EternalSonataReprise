@@ -68,6 +68,7 @@
 
 #include "eternalsonata_photo_api.h"
 #include "photo_system.h"
+#include "companion_system.h"
 #include "equipment_system.h"
 #include "flag_system.h"
 #include "game_settings.h"
@@ -601,6 +602,7 @@ REX_HOOK_RAW(sub_82240AF8) {
   NotifyMusicSaveLoaded();
   NotifyItemSaveLoaded();
   NotifyEquipmentSaveLoaded();
+  NotifyCompanionSaveLoaded();
   NotifyGameSettingsSaveLoaded();
   NotifyFlagsSaveLoaded();
   NotifySaveRecordLoaded(save);

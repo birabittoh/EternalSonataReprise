@@ -1,0 +1,859 @@
+// eternalsonata - Companion app integration.
+//
+// Computes the milestones and stats of the companion pack (see
+// docs/companion.md) from the engine APIs and hands them to the rcomp client.
+// Everything runs on the guest frame tick or in a mod registry event handler;
+// the client's own worker thread only ever sees the values already copied into
+// it, never guest memory.
+
+#include "companion_system.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cctype>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <functional>
+#include <type_traits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <rex/cvar.h>
+#include <rex/logging.h>
+#include <rex/runtime.h>
+#include <rex/system/mod_registry.h>
+#include <rex/system/mod_state.h>
+#include <rcomp/rcomp.h>
+#include <rcomp/rexglue.h>
+
+#include "eternalsonata_achievement_api.h"
+#include "eternalsonata_battle_api.h"
+#include "eternalsonata_cutscene_api.h"
+#include "eternalsonata_flag_api.h"
+#include "eternalsonata_item_api.h"
+#include "eternalsonata_music_api.h"
+#include "eternalsonata_overworld_api.h"
+#include "eternalsonata_party_api.h"
+#include "eternalsonata_photo_api.h"
+#include "eternalsonata_piano_music_api.h"
+#include "eternalsonata_save_api.h"
+#include "native_renderer.h"
+
+#ifndef ETERNALSONATA_VERSION
+#define ETERNALSONATA_VERSION ""
+#endif
+
+REXCVAR_DEFINE_BOOL(companion_enabled, true, "Companion",
+                    "Mirror progress and screenshots to a paired phone (nothing is sent until paired)");
+REXCVAR_DEFINE_STRING(companion_server_url, "https://es.birabittoh.duckdns.org", "Companion",
+                      "Companion server URL");
+
+// The engine's own entry points, declared from the API headers' function types
+// so the signatures cannot drift.
+#define ES_API(name) extern "C" std::remove_pointer_t<name##Fn> name
+ES_API(EternalSonataGetScenarioCounter);
+ES_API(EternalSonataGetEncoreCount);
+ES_API(EternalSonataGetSaveLocation);
+ES_API(EternalSonataGetSaveSlotEncoreState);
+ES_API(EternalSonataIsCharacterInParty);
+ES_API(EternalSonataGetCharacterStats);
+ES_API(EternalSonataGetPartyLevel);
+ES_API(EternalSonataGetScorePieceCount);
+ES_API(EternalSonataIsScorePieceUnlocked);
+ES_API(EternalSonataGetPianoMusicCount);
+ES_API(EternalSonataGetPianoMusic);
+ES_API(EternalSonataGetMusicTracks);
+ES_API(EternalSonataGetPhotoCount);
+ES_API(EternalSonataGetPhotos);
+ES_API(EternalSonataGetOwnedItemCount);
+ES_API(EternalSonataGetGold);
+ES_API(EternalSonataGetAchievements);
+ES_API(EternalSonataIsAchievementUnlocked);
+ES_API(EternalSonataGetBattleState);
+ES_API(EternalSonataIsCutsceneActive);
+ES_API(EternalSonataIsPartyAvailable);
+ES_API(EternalSonataGetPlayTime);
+ES_API(EternalSonataGetFieldPosition);
+
+namespace eternalsonata {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr const char* kCharIds[] = {"allegretto", "polka",   "beat",     "frederic", "viola",
+                                    "salsa",      "jazz",    "falsetto", "claves",   "march"};
+constexpr int kCharCount = 10;
+constexpr const char* kChapterTitles[] = {"Raindrops", "Revolution", "Fantaisie-Impromptu",
+                                          "Grande Valse Brillante", "Nocturne", "Tristesse",
+                                          "Heroic", "Heaven's Mirror"};
+// Flag ids the piano pieces are keyed by, never their index.
+constexpr struct {
+  int flag;
+  const char* id;
+} kPiano[] = {{80, "piano_raindrops"},
+              {81, "piano_revolution"},
+              {82, "piano_fantaisie_impromptu"},
+              {83, "piano_grande_valse_brillante"},
+              {84, "piano_nocturne"},
+              {85, "piano_tristesse"},
+              {86, "piano_heroic"}};
+constexpr struct {
+  int tab;
+  const char* id;
+  int total;
+} kMusicTabs[] = {{0, "music_event", 22}, {1, "music_field", 31}, {2, "music_battle", 9}};
+
+constexpr int kFsmDefeat = ETERNALSONATA_BATTLE_FSM_DEFEAT;
+constexpr int kFsmEscaped = ETERNALSONATA_BATTLE_FSM_ESCAPED;
+constexpr int kFsmEnding = ETERNALSONATA_BATTLE_FSM_ENDING;
+
+// A save restore settles over a moment (achievements included), so anything
+// that turns up inside this window is adopted without a screenshot.
+constexpr auto kLoadWindow = std::chrono::seconds(4);
+
+int64_t NowUnix() { return static_cast<int64_t>(std::time(nullptr)); }
+
+// Persisted state -------------------------------------------------------------
+
+struct Json {
+  enum Kind { kNone, kNum, kStr, kObj, kArr } kind = kNone;
+  int64_t num = 0;
+  std::string str;
+  std::map<std::string, Json> obj;
+  std::vector<Json> arr;
+};
+
+// A forgiving parser for the file this module writes; anything else yields kNone.
+struct JsonParser {
+  const std::string& s;
+  size_t i = 0;
+  void Ws() {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+  }
+  bool Str(std::string& out) {
+    if (i >= s.size() || s[i] != '"') return false;
+    ++i;
+    out.clear();
+    while (i < s.size() && s[i] != '"') {
+      if (s[i] == '\\' && i + 1 < s.size()) {
+        ++i;
+        out += s[i] == 'n' ? '\n' : s[i];
+      } else {
+        out += s[i];
+      }
+      ++i;
+    }
+    if (i >= s.size()) return false;
+    ++i;
+    return true;
+  }
+  bool Value(Json& v, int depth = 0) {
+    Ws();
+    if (i >= s.size() || depth > 8) return false;
+    if (s[i] == '"') {
+      v.kind = Json::kStr;
+      return Str(v.str);
+    }
+    if (s[i] == '{') {
+      v.kind = Json::kObj;
+      ++i;
+      Ws();
+      if (i < s.size() && s[i] == '}') return ++i, true;
+      for (;;) {
+        Ws();
+        std::string k;
+        if (!Str(k)) return false;
+        Ws();
+        if (i >= s.size() || s[i++] != ':') return false;
+        if (!Value(v.obj[k], depth + 1)) return false;
+        Ws();
+        if (i < s.size() && s[i] == ',') {
+          ++i;
+          continue;
+        }
+        if (i < s.size() && s[i] == '}') return ++i, true;
+        return false;
+      }
+    }
+    if (s[i] == '[') {
+      v.kind = Json::kArr;
+      ++i;
+      Ws();
+      if (i < s.size() && s[i] == ']') return ++i, true;
+      for (;;) {
+        v.arr.emplace_back();
+        if (!Value(v.arr.back(), depth + 1)) return false;
+        Ws();
+        if (i < s.size() && s[i] == ',') {
+          ++i;
+          continue;
+        }
+        if (i < s.size() && s[i] == ']') return ++i, true;
+        return false;
+      }
+    }
+    char* end = nullptr;
+    v.kind = Json::kNum;
+    v.num = std::strtoll(s.c_str() + i, &end, 10);
+    if (end == s.c_str() + i) return false;
+    i = static_cast<size_t>(end - s.c_str());
+    return true;
+  }
+};
+
+std::string Escape(const std::string& in) {
+  std::string out;
+  for (char c : in) {
+    if (c == '"' || c == '\\') out += '\\';
+    out += c == '\n' ? ' ' : c;
+  }
+  return out;
+}
+
+struct State {
+  std::mutex mu;
+  rex::Runtime* runtime = nullptr;
+  std::unique_ptr<rcomp::rexglue::Companion> companion;
+  std::filesystem::path counters_path;
+
+  // Persisted. latched: milestone id -> first seen (unix). counters: counted
+  // stats. maxes: the highest progress ever seen for a counter milestone.
+  std::map<std::string, int64_t> latched;
+  std::map<std::string, int64_t> counters;
+  std::map<std::string, int64_t> maxes;
+  std::set<std::string> areas;
+  bool dirty = false;
+  Clock::time_point last_save{};
+
+  // Session only.
+  std::map<int, int> levels;
+  std::string area;
+  std::string last_label;
+  std::string last_location_area;
+  bool battle_active = false;
+  bool outcome_seen = false;
+  bool was_available = false;
+  bool game_clear_check = true;
+  Clock::time_point load_until{};
+  Clock::time_point next_poll{};
+  int last_chapter = -1;
+  int last_encore = 0;
+  int playing = -1;
+  int64_t last_play_time = -1;
+  Clock::time_point play_time_moved{};
+  std::string party_json = "{\"members\":[]}";
+};
+
+State* g = nullptr;
+std::atomic<bool> g_poll_now{false};
+std::atomic<bool> g_save_loaded{false};
+
+bool InLoadWindow() { return Clock::now() < g->load_until; }
+
+void Save(bool force) {
+  if (g->counters_path.empty() || (!g->dirty && !force)) return;
+  const auto now = Clock::now();
+  if (!force && now - g->last_save < std::chrono::seconds(10)) return;
+  g->last_save = now;
+  g->dirty = false;
+  std::ostringstream o;
+  auto dump = [&o](const char* name, const std::map<std::string, int64_t>& m) {
+    o << '"' << name << "\":{";
+    bool first = true;
+    for (const auto& [k, v] : m) {
+      o << (first ? "" : ",") << '"' << Escape(k) << "\":" << v;
+      first = false;
+    }
+    o << '}';
+  };
+  o << "{\"version\":1,";
+  dump("latched", g->latched);
+  o << ',';
+  dump("counters", g->counters);
+  o << ',';
+  dump("maxes", g->maxes);
+  o << ",\"areas\":[";
+  bool first = true;
+  for (const auto& a : g->areas) {
+    o << (first ? "" : ",") << '"' << Escape(a) << '"';
+    first = false;
+  }
+  o << "]}\n";
+  std::error_code ec;
+  std::filesystem::create_directories(g->counters_path.parent_path(), ec);
+  const auto tmp = std::filesystem::path(g->counters_path).concat(".tmp");
+  {
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) return;
+    f << o.str();
+  }
+  std::filesystem::rename(tmp, g->counters_path, ec);
+}
+
+void Load() {
+  std::ifstream f(g->counters_path, std::ios::binary);
+  if (!f) return;
+  std::stringstream buf;
+  buf << f.rdbuf();
+  const std::string text = buf.str();
+  Json root;
+  JsonParser p{text};
+  if (!p.Value(root) || root.kind != Json::kObj) return;
+  auto read = [&root](const char* name, std::map<std::string, int64_t>& out) {
+    auto it = root.obj.find(name);
+    if (it == root.obj.end() || it->second.kind != Json::kObj) return;
+    for (const auto& [k, v] : it->second.obj)
+      if (v.kind == Json::kNum) out[k] = v.num;
+  };
+  read("latched", g->latched);
+  read("counters", g->counters);
+  read("maxes", g->maxes);
+  auto it = root.obj.find("areas");
+  if (it != root.obj.end() && it->second.kind == Json::kArr)
+    for (const auto& a : it->second.arr)
+      if (a.kind == Json::kStr) g->areas.insert(a.str);
+}
+
+// Reporting ----------------------------------------------------------------------
+
+void AutoShot(const char* id, const char* caption) {
+  if (InLoadWindow()) return;
+  const std::string trigger = std::string("milestone:") + id;
+  rcomp_request_screenshot(RCOMP_SHOT_AUTO, trigger.c_str(), caption);
+}
+
+// Sticky: once done it is never sent as false again. Returns true on the first
+// time. g->mu held.
+bool Latch(const std::string& id, int progress = 0) {
+  auto [it, added] = g->latched.emplace(id, NowUnix());
+  if (added) g->dirty = true;
+  rcomp_set_milestone(id.c_str(), 1, progress);
+  return added;
+}
+
+// A counter milestone: progress is the highest value ever seen. g->mu held.
+bool Counter(const std::string& id, int64_t value, int64_t total) {
+  int64_t& best = g->maxes[id];
+  if (value > best) {
+    best = value;
+    g->dirty = true;
+  }
+  const bool done = best >= total || g->latched.count(id);
+  if (done) return Latch(id, static_cast<int>(std::min(best, total)));
+  rcomp_set_milestone(id.c_str(), 0, static_cast<int>(best));
+  return false;
+}
+
+// Bumps a counted stat. g->mu held.
+void Count(const std::string& id, int64_t delta = 1) {
+  int64_t& v = g->counters[id];
+  v += delta;
+  g->dirty = true;
+  rcomp_set_stat_i64(id.c_str(), v);
+}
+
+void PublishCounters() {
+  static const char* kCounted[] = {
+      "areas_visited", "cutscenes_watched", "saves_made",    "battles_started",   "battles_won",
+      "battles_lost",  "battles_fled",      "enemies_defeated", "party_knockouts", "criticals",
+      "parries",       "harmony_chains",    "counterattacks", "items_used",        "photos_taken",
+      "photos_developed"};
+  rcomp_set_stat_i64("areas_visited", static_cast<int64_t>(g->areas.size()));
+  for (const char* id : kCounted)
+    if (std::strcmp(id, "areas_visited") != 0) rcomp_set_stat_i64(id, g->counters[id]);
+  const int64_t won = g->counters["battles_won"];
+  Counter("battles_won_100", std::min<int64_t>(won, 100), 100);
+}
+
+std::string ChapterTitle(int chapter) {
+  if (chapter <= 0) return "Prologue";
+  const int idx = std::min(chapter, 8) - 1;
+  std::string t = chapter == 8 ? "Final Chapter" : "Chapter " + std::to_string(chapter);
+  return t + ": " + kChapterTitles[idx];
+}
+
+// g->mu held.
+void UpdateLabel(bool playing, int chapter, int encore) {
+  if (!playing) {
+    if (!g->last_label.empty()) {
+      g->last_label.clear();
+      rcomp_set_session_label("");
+    }
+    return;
+  }
+  std::string inner = ChapterTitle(chapter);
+  if (encore > 0) inner += ", Encore " + std::to_string(encore);
+  std::string label = (g->area.empty() ? std::string() : g->area + " ") + "(" + inner + ")";
+  if (g->battle_active) label = "Battle, " + label;
+  if (label != g->last_label) {
+    g->last_label = label;
+    rcomp_set_session_label(label.c_str());
+  }
+  if (g->area != g->last_location_area) {
+    g->last_location_area = g->area;
+    rcomp_set_location("", 0, 0, g->area.c_str());
+  }
+}
+
+// Only in gameplay: a battle, a cutscene, or the field with the play clock
+// running (it stops in menus and on the title screen). g->mu held.
+void UpdatePlaying(int play_time) {
+  const auto now = Clock::now();
+  if (play_time != g->last_play_time) {
+    if (g->last_play_time >= 0) g->play_time_moved = now;
+    g->last_play_time = play_time;
+  }
+  EternalSonataFieldPosition pos{};
+  const bool field = EternalSonataGetFieldPosition(&pos) >= 0 &&
+                     now - g->play_time_moved < std::chrono::seconds(5);
+  const bool cutscene = EternalSonataIsCutsceneActive() == 1;
+  const int playing = (g->battle_active || cutscene || field) ? 1 : 0;
+  if (playing != g->playing) {
+    g->playing = playing;
+    rcomp_set_playing(playing);
+  }
+}
+
+// What the `party` request answers from; refreshed here so the worker thread
+// never reads guest memory. g->mu held.
+void UpdatePartySnapshot(bool party_ok) {
+  if (!party_ok) return;
+  std::ostringstream o;
+  o << "{\"members\":[";
+  bool first = true;
+  for (int c = 1; c <= kCharCount; ++c) {
+    EternalSonataCharacterStats st{};
+    if (EternalSonataIsCharacterInParty(c) != 1 || EternalSonataGetCharacterStats(c, &st) < 0) continue;
+    o << (first ? "" : ",") << "{\"id\":\"" << kCharIds[c - 1] << "\",\"level\":" << st.level
+      << ",\"hp\":" << st.hp << ",\"hp_max\":" << st.hp_max << '}';
+    first = false;
+  }
+  o << "]}";
+  g->party_json = o.str();
+}
+
+// The once per second reads (all plain guest memory reads). g->mu held.
+void Poll() {
+  const int scenario = EternalSonataGetScenarioCounter();
+  const bool party_ok = EternalSonataIsPartyAvailable() > 0;
+  const bool available = scenario >= 0 || party_ok;
+  if (available && !g->was_available) g->load_until = Clock::now() + kLoadWindow;
+  g->was_available = available;
+  if (!available) {
+    UpdateLabel(false, 0, 0);
+    if (g->playing != 0) {
+      g->playing = 0;
+      rcomp_set_playing(0);
+    }
+    return;
+  }
+
+  const int chapter = scenario >= 0 ? scenario / 1000 : -1;
+  const int encore = EternalSonataGetEncoreCount();
+  if (scenario >= 0) {
+    rcomp_set_stat_i64("scenario", scenario);
+    rcomp_set_stat_i64("chapter", chapter);
+    for (int k = 1; k <= 8; ++k) {
+      const std::string id = "chapter_" + std::to_string(k);
+      if (chapter >= k) Latch(id);
+      else if (g->latched.count(id)) Latch(id);
+      else rcomp_set_milestone(id.c_str(), 0, 0);
+    }
+  }
+  if (encore >= 0) {
+    rcomp_set_stat_i64("encore_count", encore);
+    for (const int n : {1, 3}) {
+      const std::string id = "encore_" + std::to_string(n);
+      if (encore >= n) {
+        if (Latch(id) && n == 1) AutoShot("encore_1", "Encore begins");
+      } else if (g->latched.count(id)) {
+        Latch(id);
+      } else {
+        rcomp_set_milestone(id.c_str(), 0, 0);
+      }
+    }
+  }
+
+  // game_clear: cheap sources every poll, the slot scan on start and after a save.
+  bool clear = false;
+  if (EternalSonataIsAchievementUnlocked(8) == 1) clear = true;
+  if (encore >= 1) clear = true;
+  if (EternalSonataGetSaveLocation() == ETERNALSONATA_SAVE_LOCATION_GAME_CLEAR) clear = true;
+  if (!clear && g->game_clear_check) {
+    for (int slot = 0; slot < 10 && !clear; ++slot)
+      if (EternalSonataGetSaveSlotEncoreState(slot) > 0) clear = true;
+  }
+  g->game_clear_check = false;
+  if (!g->latched.count("game_clear") && !clear) {
+    rcomp_set_milestone("game_clear", 0, 0);
+  } else if (Latch("game_clear") && clear) {
+    AutoShot("game_clear", "The Curtain Falls");
+  }
+
+  // Party.
+  if (party_ok) {
+    int joined = 0;
+    int highest = 0;
+    bool any99 = false;
+    for (int c = 1; c <= kCharCount; ++c) {
+      const std::string joined_id = std::string("joined_") + kCharIds[c - 1];
+      const bool in_party = EternalSonataIsCharacterInParty(c) == 1;
+      if (in_party) Latch(joined_id);
+      else if (!g->latched.count(joined_id)) rcomp_set_milestone(joined_id.c_str(), 0, 0);
+      if (g->latched.count(joined_id)) ++joined;
+      EternalSonataCharacterStats st{};
+      if (in_party && EternalSonataGetCharacterStats(c, &st) >= 0) {
+        g->levels[c] = st.level;
+        highest = std::max(highest, static_cast<int>(st.level));
+        if (st.level >= ETERNALSONATA_LEVEL_MAX) any99 = true;
+      }
+    }
+    for (const auto& [c, level] : g->levels)
+      rcomp_set_stat_i64((std::string("level_") + kCharIds[c - 1]).c_str(), level);
+    if (highest > 0) rcomp_set_stat_i64("highest_level", highest);
+    if (any99) Latch("level_99");
+    else if (!g->latched.count("level_99")) rcomp_set_milestone("level_99", 0, 0);
+    Counter("party_roster", joined, kCharCount);
+    const int party_level = EternalSonataGetPartyLevel();
+    if (party_level >= 0) rcomp_set_stat_i64("party_level", party_level);
+  }
+
+  // Score pieces.
+  const int pieces = EternalSonataGetScorePieceCount();
+  if (pieces >= 0) {
+    rcomp_set_stat_i64("score_pieces_found", pieces);
+    Counter("score_pieces", pieces, 32);
+    for (int n = 1; n <= 32; ++n) {
+      char id[24];
+      std::snprintf(id, sizeof(id), "score_piece_%02d", n);
+      if (EternalSonataIsScorePieceUnlocked(n) == 1) Latch(id);
+      else if (!g->latched.count(id)) rcomp_set_milestone(id, 0, 0);
+    }
+  }
+
+  // Piano.
+  const int piano_count = EternalSonataGetPianoMusicCount();
+  if (piano_count >= 0) {
+    std::set<int> have;
+    for (int i = 0; i < piano_count; ++i) {
+      EternalSonataPianoMusic p{};
+      if (EternalSonataGetPianoMusic(i, &p) >= 0 && p.unlocked_saved == 1) have.insert(p.flag_id);
+    }
+    int latched = 0;
+    int saved = 0;
+    for (const auto& piece : kPiano) {
+      const bool has = have.count(piece.flag) > 0;
+      if (has) {
+        Latch(piece.id);
+        ++saved;
+      } else if (!g->latched.count(piece.id)) {
+        rcomp_set_milestone(piece.id, 0, 0);
+      }
+      if (g->latched.count(piece.id)) ++latched;
+    }
+    rcomp_set_stat_i64("piano_unlocked", saved);
+    if (Counter("piano_all", latched, 7)) AutoShot("piano_all", "All piano pieces unlocked");
+  }
+
+  // Music.
+  int music_total = 0;
+  bool music_ok = false;
+  for (const auto& tab : kMusicTabs) {
+    EternalSonataMusicTrack buf[66];
+    const int n = EternalSonataGetMusicTracks(buf, 66, tab.tab);
+    if (n < 0) continue;
+    music_ok = true;
+    int unlocked = 0;
+    for (int i = 0; i < std::min(n, 66); ++i) unlocked += buf[i].unlocked ? 1 : 0;
+    music_total += unlocked;
+    Counter(tab.id, unlocked, tab.total);
+  }
+  if (music_ok) rcomp_set_stat_i64("music_unlocked", music_total);
+
+  // Photos.
+  const int photos = EternalSonataGetPhotoCount();
+  if (photos >= 0) {
+    rcomp_set_stat_i64("photos_in_album", photos);
+    Counter("photo_album_full", photos, ETERNALSONATA_PHOTO_CAPACITY);
+    if (photos >= 1) Latch("photo_first");
+    EternalSonataPhoto album[ETERNALSONATA_PHOTO_CAPACITY];
+    const int n = EternalSonataGetPhotos(album, ETERNALSONATA_PHOTO_CAPACITY);
+    bool developed = false;
+    bool best = false;
+    for (int i = 0; i < std::min(n, ETERNALSONATA_PHOTO_CAPACITY); ++i) {
+      developed |= album[i].is_developed == 1;
+      best |= album[i].rank == ETERNALSONATA_PHOTO_RANK_BEST;
+    }
+    if (developed) Latch("photo_developed");
+    if (best) Latch("photo_best");
+    for (const char* id : {"photo_first", "photo_developed", "photo_best"})
+      if (!g->latched.count(id)) rcomp_set_milestone(id, 0, 0);
+  }
+
+  // Plain stats.
+  const int items = EternalSonataGetOwnedItemCount();
+  if (items >= 0) rcomp_set_stat_i64("items_distinct", items);
+  const int gold = EternalSonataGetGold();
+  if (gold >= 0) rcomp_set_stat_i64("gold", gold);
+  const int play_time = EternalSonataGetPlayTime();
+  if (play_time >= 0) rcomp_set_stat_i64("play_time", play_time);
+  EternalSonataAchievement list[32];
+  const int n = EternalSonataGetAchievements(list, 32);
+  if (n >= 0) {
+    int64_t score = 0;
+    for (int i = 0; i < std::min(n, 32); ++i)
+      if (list[i].unlocked && !list[i].is_custom) score += list[i].gamerscore;
+    rcomp_set_stat_i64("gamerscore", score);
+  }
+
+  PublishCounters();
+  UpdateLabel(true, chapter < 0 ? 0 : chapter, encore < 0 ? 0 : encore);
+  UpdatePartySnapshot(party_ok);
+  UpdatePlaying(play_time);
+  Save(false);
+}
+
+// Every frame: the battle edge detector. g->mu held.
+void BattleEdges() {
+  EternalSonataBattleState st{};
+  const bool ok = EternalSonataGetBattleState(&st) >= 0;
+  const bool active = ok && st.active == 1;
+  if (active && !g->battle_active) {
+    g->outcome_seen = false;
+    Count("battles_started");
+    Latch("first_battle");
+    g_poll_now = true;
+  }
+  if (active && !g->outcome_seen &&
+      (st.fsm_state == kFsmDefeat || st.fsm_state == kFsmEscaped || st.fsm_state == kFsmEnding)) {
+    g->outcome_seen = true;
+    if (st.fsm_state == kFsmEnding) {
+      Count("battles_won");
+      Latch("first_victory");
+    } else {
+      Count(st.fsm_state == kFsmDefeat ? "battles_lost" : "battles_fled");
+    }
+    g_poll_now = true;
+  }
+  if (active != g->battle_active) g_poll_now = true;
+  g->battle_active = active;
+}
+
+void Tick() {
+  if (!g) return;
+  if (g_save_loaded.exchange(false)) {
+    std::lock_guard<std::mutex> lock(g->mu);
+    g->load_until = Clock::now() + kLoadWindow;
+    g->game_clear_check = true;
+    g_poll_now = true;
+  }
+  if (InLoadWindow() && g->companion) g->companion->ResetAchievementBaseline();
+  {
+    std::lock_guard<std::mutex> lock(g->mu);
+    BattleEdges();
+    const auto now = Clock::now();
+    if (g_poll_now.exchange(false) || now >= g->next_poll) {
+      g->next_poll = now + std::chrono::seconds(1);
+      Poll();
+    }
+  }
+  if (g->companion) g->companion->OnFrame();
+}
+
+// Events -------------------------------------------------------------------------
+
+template <typename T>
+const T* As(const rex::system::ModRegistry::EventPayload& p) {
+  return p.bytes.size() >= sizeof(T) ? reinterpret_cast<const T*>(p.bytes.data()) : nullptr;
+}
+
+void Subscribe(rex::system::ModRegistry* reg) {
+  using P = rex::system::ModRegistry::EventPayload;
+  auto on = [reg](const char* name, std::function<void(const P&)> fn) {
+    reg->Subscribe(name, [fn = std::move(fn)](const P& p) {
+      if (!g) return;
+      std::lock_guard<std::mutex> lock(g->mu);
+      fn(p);
+    });
+  };
+  auto refresh = [](const P&) { g_poll_now = true; };
+  on(ETERNALSONATA_FLAG_EVENT_SCENARIO_CHANGED, refresh);
+  on(ETERNALSONATA_FLAG_EVENT_ENCORE_COUNT_CHANGED, refresh);
+  on(ETERNALSONATA_PIANO_MUSIC_EVENT_UNLOCKED, refresh);
+  on(ETERNALSONATA_MUSIC_EVENT_UNLOCKED, refresh);
+  on(ETERNALSONATA_ITEM_EVENT_GAINED, refresh);
+  on(ETERNALSONATA_SAVE_EVENT_COMPLETED, [](const P&) {
+    Count("saves_made");
+    g->game_clear_check = true;
+    g_poll_now = true;
+  });
+  on(ETERNALSONATA_CUTSCENE_EVENT_ENDED, [](const P&) { Count("cutscenes_watched"); });
+  on(ETERNALSONATA_PHOTO_EVENT_ADDED, [](const P&) {
+    Count("photos_taken");
+    Latch("photo_first");
+    g_poll_now = true;
+  });
+  on(ETERNALSONATA_PHOTO_EVENT_DEVELOPED, [](const P&) {
+    Count("photos_developed");
+    Latch("photo_developed");
+    g_poll_now = true;
+  });
+  on(ETERNALSONATA_OVERWORLD_EVENT_AREA_ENTERED, [](const P& p) {
+    const auto* e = As<EternalSonataOverworldEvent>(p);
+    if (!e) return;
+    const char* name = e->area_name;
+    if (!name[0]) return;  // support and event areas keep the previous one
+    g->area.assign(name, strnlen(name, sizeof(e->area_name)));
+    if (g->areas.insert(std::string(e->area_id, strnlen(e->area_id, sizeof(e->area_id)))).second)
+      g->dirty = true;
+    g_poll_now = true;
+  });
+  on(ETERNALSONATA_BATTLE_EVENT_DOWN, [](const P& p) {
+    const auto* e = As<EternalSonataBattleDown>(p);
+    if (!e) return;
+    if (e->target_kind == ETERNALSONATA_BATTLE_ACTOR_ENEMY) Count("enemies_defeated");
+    else if (e->target_kind == ETERNALSONATA_BATTLE_ACTOR_PARTY) Count("party_knockouts");
+  });
+  on(ETERNALSONATA_BATTLE_EVENT_CRITICAL, [](const P& p) {
+    const auto* e = As<EternalSonataBattleEffect>(p);
+    if (e && e->source_kind == ETERNALSONATA_BATTLE_ACTOR_PARTY) {
+      Count("criticals");
+      Latch("first_critical");
+    }
+  });
+  on(ETERNALSONATA_BATTLE_EVENT_PARRY, [](const P& p) {
+    const auto* e = As<EternalSonataBattleEffect>(p);
+    if (e && e->target_kind == ETERNALSONATA_BATTLE_ACTOR_PARTY) {
+      Count("parries");
+      Latch("first_parry");
+    }
+  });
+  on(ETERNALSONATA_BATTLE_EVENT_HARMONY_CHAIN, [](const P& p) {
+    const auto* e = As<EternalSonataBattleAction>(p);
+    if (e && e->actor_kind == ETERNALSONATA_BATTLE_ACTOR_PARTY) {
+      Count("harmony_chains");
+      Latch("first_harmony_chain");
+    }
+  });
+  on(ETERNALSONATA_BATTLE_EVENT_COUNTERATTACK, [](const P& p) {
+    const auto* e = As<EternalSonataBattleAction>(p);
+    if (e && e->actor_kind == ETERNALSONATA_BATTLE_ACTOR_PARTY) {
+      Count("counterattacks");
+      Latch("first_counterattack");
+    }
+  });
+  on(ETERNALSONATA_BATTLE_EVENT_ITEM, [](const P& p) {
+    const auto* e = As<EternalSonataBattleAction>(p);
+    if (e && e->actor_kind == ETERNALSONATA_BATTLE_ACTOR_PARTY) Count("items_used");
+  });
+}
+
+// Capture: the guest image the present blit samples, one GPU readback per request.
+bool CaptureNative(rex::Runtime* runtime, rcomp::rexglue::CapturedFrame& out,
+                   std::vector<uint8_t>& pixels) {
+  // Only the full image is offered; the pack advertises just that.
+  if (out.variant != "full") return false;
+  // An emulated Xenos backend has a graphics system and a presenter of its own.
+  if (runtime->graphics_system()) {
+    out.use_presenter = true;
+    return false;
+  }
+  if (out.fresh) RequestPresentCapture();
+  int w = 0;
+  int h = 0;
+  if (!TakePresentCapture(pixels, w, h)) {
+    out.retry = true;
+    return false;
+  }
+  out.rgba = pixels.data();
+  out.width = w;
+  out.height = h;
+  out.stride = w * 4;
+  return true;
+}
+
+}  // namespace
+
+void BindCompanionSystem(rex::Runtime* runtime, rex::ui::ImGuiDrawer* drawer,
+                         const std::filesystem::path& user_data_root) {
+  if (g || !runtime || !REXCVAR_GET(companion_enabled)) return;
+  g = new State();
+  g->runtime = runtime;
+  const auto dir = user_data_root / "companion";
+  g->counters_path = dir / "eternalsonata_counters.json";
+  Load();
+
+  rcomp::rexglue::Options o;
+  o.server_url = REXCVAR_GET(companion_server_url);
+  o.game_id = "eternalsonata";
+  o.game_version = ETERNALSONATA_VERSION[0] ? ETERNALSONATA_VERSION : "dev";
+  o.platform = rex::system::ModState::HostPlatformId();
+  o.data_dir = dir.string();
+  // The pack is the catalogue; custom (mod) achievements have unstable ids.
+  o.define_achievements = false;
+  o.achievement_id_max = ETERNALSONATA_CUSTOM_ACHIEVEMENT_ID_MIN - 1;
+  o.log = [](int level, const char* msg) {
+    if (level >= RCOMP_LOG_ERROR) REXLOG_WARN("[companion] {}", msg);
+    else REXLOG_DEBUG("[companion] {}", msg);
+  };
+  auto pixels = std::make_shared<std::vector<uint8_t>>();
+  o.capture = [runtime, pixels](rcomp::rexglue::CapturedFrame& out) {
+    return CaptureNative(runtime, out, *pixels);
+  };
+  g->companion = std::make_unique<rcomp::rexglue::Companion>(std::move(o));
+  g->companion->OnCreateDialogs(drawer);
+  g->companion->OnModuleLaunched(runtime);
+
+  // Replay the persisted values so a restart does not blank them.
+  {
+    std::lock_guard<std::mutex> lock(g->mu);
+    for (const auto& [id, at] : g->latched) rcomp_set_milestone(id.c_str(), 1, 0);
+    for (const auto& [id, v] : g->counters) rcomp_set_stat_i64(id.c_str(), v);
+    PublishCounters();
+  }
+  rcomp_set_request_handler(
+      "party",
+      [](void*, const char* id, const char*, const char*) {
+        std::string json;
+        {
+          std::lock_guard<std::mutex> lock(g->mu);
+          json = g->party_json;
+        }
+        rcomp_respond(id, 1, json.c_str());
+      },
+      nullptr);
+  if (auto* reg = runtime->mod_registry()) {
+    Subscribe(reg);
+    reg->RegisterTick([] { Tick(); });
+  }
+  REXLOG_INFO("[companion] bound, server {}", REXCVAR_GET(companion_server_url));
+}
+
+void ShutdownCompanionSystem() {
+  if (!g) return;
+  State* s = g;
+  {
+    std::lock_guard<std::mutex> lock(s->mu);
+    Save(true);
+  }
+  s->companion.reset();
+  // Leaked on purpose: late guest-thread events may still look at g.
+}
+
+void NotifyCompanionSaveLoaded() { g_save_loaded = true; }
+
+void ToggleCompanionDialog() {
+  if (g && g->companion) g->companion->ToggleDialog();
+}
+
+}  // namespace eternalsonata
