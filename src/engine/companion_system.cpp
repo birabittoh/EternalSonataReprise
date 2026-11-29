@@ -51,6 +51,7 @@
 #include "eternalsonata_piano_music_api.h"
 #include "eternalsonata_save_api.h"
 #include "native_renderer.h"
+#include "room_presence.h"
 #include "target.h"
 #include "ui_text.h"
 
@@ -581,13 +582,17 @@ bool UpdatePlayerLocation() {
   constexpr float kTwoPi = 6.2831853f;
   EternalSonataFieldPosition pos{};
   const bool field = EternalSonataGetFieldPosition(&pos) >= 0 && !g->area_id.empty();
-  const bool area_changed = g->area != g->last_location_area || g->area_id != g->last_location_id;
+  // Mysterious Unison reuses a layout across floors, so the node code is part
+  // of the map id; without it the pin cannot tell the rooms apart.
+  const uint32_t node = field ? GetRoomPresence().UnisonNode() : 0;
+  const std::string map_id = node ? g->area_id + "_" + std::to_string(node) : g->area_id;
+  const bool area_changed = g->area != g->last_location_area || map_id != g->last_location_id;
   if (field) {
     EternalSonataFieldFacing facing{};
     const bool has_yaw = EternalSonataGetFieldFacing(&facing) >= 0 && std::isfinite(facing.yaw);
     const float dx = pos.x - g->last_location_x;
     const float dz = pos.z - g->last_location_z;
-    const bool placed = g->last_location_placed && g->area_id == g->last_location_id;
+    const bool placed = g->last_location_placed && map_id == g->last_location_id;
     float turn = 0;
     if (has_yaw && g->last_location_has_yaw) {
       turn = std::fabs(std::remainder(facing.yaw - g->last_location_yaw, kTwoPi));
@@ -596,25 +601,25 @@ bool UpdatePlayerLocation() {
     if (placed && dx * dx + dz * dz < kMoveThreshold * kMoveThreshold && !heading_changed &&
         g->area == g->last_location_area)
       return true;
-    if (g->area_id != g->last_location_id) ClearActors();  // never show the old map's enemies on the new one
+    if (map_id != g->last_location_id) ClearActors();  // never show the old map's enemies on the new one
     g->last_location_placed = true;
     g->last_location_x = pos.x;
     g->last_location_z = pos.z;
     g->last_location_yaw = has_yaw ? facing.yaw : 0.0f;
     g->last_location_has_yaw = has_yaw;
     g->last_location_area = g->area;
-    g->last_location_id = g->area_id;
+    g->last_location_id = map_id;
     if (has_yaw) {
-      rcomp_set_location_heading(g->area_id.c_str(), pos.x, pos.z, facing.yaw, g->area.c_str());
+      rcomp_set_location_heading(map_id.c_str(), pos.x, pos.z, facing.yaw, g->area.c_str());
     } else {
-      rcomp_set_location(g->area_id.c_str(), pos.x, pos.z, g->area.c_str());
+      rcomp_set_location(map_id.c_str(), pos.x, pos.z, g->area.c_str());
     }
   } else if (area_changed) {
     ClearActors();
     g->last_location_placed = false;
     g->last_location_has_yaw = false;
     g->last_location_area = g->area;
-    g->last_location_id = g->area_id;
+    g->last_location_id = map_id;
     rcomp_set_location("", 0, 0, g->area.c_str());
   }
   return field;

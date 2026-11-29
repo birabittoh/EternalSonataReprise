@@ -58,6 +58,10 @@ class RoomPresence {
   // and safe from any thread. Exported to mods as EternalSonataIsBattleActive.
   bool IsBattleActive();
 
+  // Current Mysterious Unison node code (floor * 1000 + room), or 0 when the
+  // loaded area is not a Unison room or the dungeon state is inactive.
+  uint32_t UnisonNode();
+
   // Canonical id and display name shared by presence and overworld events.
   AreaDescription CurrentArea();
   AreaDescription DescribeArea(std::string area_id) const;

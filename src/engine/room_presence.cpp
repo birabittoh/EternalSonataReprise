@@ -212,6 +212,27 @@ std::string RoomPresence::PresenceString() {
   return presence_string_;
 }
 
+uint32_t RoomPresence::UnisonNode() {
+  if (!kernel_state_ || !kernel_state_->memory()) {
+    return 0;
+  }
+  auto* memory = kernel_state_->memory();
+  std::string area_id;
+  {
+    std::lock_guard<std::mutex> lock(area_mutex_);
+    area_id = field_area_id_;
+  }
+  if (area_id.empty()) {
+    area_id = ReadGuestCString(memory, kAreaIdGuestAddress, kAreaIdMaxLength);
+  }
+  area_id = NormalizeAreaId(std::move(area_id));
+  if (!unison::Room(area_id) || !ReadGuestU8(memory, unison::kActive)) {
+    return 0;
+  }
+  return rex::memory::load_and_swap<uint32_t>(
+      memory->TranslateVirtual<const uint8_t*>(unison::kNode));
+}
+
 bool RoomPresence::IsBattleActive() {
   if (!kernel_state_ || !kernel_state_->memory()) {
     return false;
