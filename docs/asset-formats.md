@@ -436,6 +436,53 @@ long as it exists on disk and something references its path.
   the fallback; it inserts a new 48-byte record in sorted order. Untested
   at runtime.
 
+## 3.7 Field maps: geometry and coordinates
+
+Every field area `cfdata/<area>.e` (332 of them, plus the debug rooms
+`zzz01`/`zzz02`) carries its map as a NOBJ in the bulk whose NMDL is named
+after the area (NMDL name at `+0x10`, children after a 64 byte header, 96 when
+bit 2 of the u16 at `+0x20` is set). The other NOBJs in the file are props,
+NPCs and enemies. Cutscene files `e*.e` have no area model.
+
+**Units.** Vertex floats (NSHP) are world units, the same space as the scene
+node positions `EternalSonataGetFieldPosition` reports. Everything stored as
+`i16` (walk mesh, locators, bounding spheres) is in 1/64 units. The map model
+has no transform of its own. Y is up; the game is right handed
+(`sub_82108180` builds an RH projection), and nearly every field camera looks
+towards -Z, so a map drawn with +X right and -Z up matches the usual framing.
+
+**NATR**: the walk mesh, one to four per area (some repeat the previous
+one's triangles). All triangles face up; walls are its open edges.
+
+```
++0x00 'NATR', u32 size
++0x08 i16 cx, cz, hx, hz    quadtree centre and half extent, 1/64 units
++0x10 u16 nodes, leaf_refs, tris, verts
++0x18 u16 0x0400, 6 bytes 0
++0x20 nodes[nodes]          8 bytes: four u16 children, or 0x8000, first, count
+      tris[tris]            12 bytes: u16 v0, v1, v2, 0, u16 attribute, u16 0
+      verts[verts]          i16 x, y, z, 1/64 units
+      leaf_refs[leaf_refs]  u16 triangle indices of the leaves
+      pad to 4, u32 colour[verts] (ARGB, probably character lighting)
+```
+
+**NLC2**: named locators, 32 byte records: name[16], u16 id, u16 0xFFFF,
+i16 x, y, z (1/64), u16 0, u16 yaw. `loc_NN` are entry points and sit on the
+walk mesh; `cameraN_aim` are the targets of NCAM cameras.
+
+**NCAM**: 32 byte records after the 8 byte header: u8 id, u8 kind, i16
+position x, y, z (1/64), then angles and lens values.
+
+**NSHP** (visual meshes): name at `+0x08`, vertex count `+0x1A`, face section
+count `+0x1E`, bone count `+0x20`, bounding sphere `i16 cx, cy, cz, r` at
+`+0x24` (1/64). Vertices start at `+0x38`; the stride (16 to 48) is not
+stored and is found by where the face sections end. Strips use `0xFFFF`
+restarts; the packed normal at `+0x0C` is 10:10:10 with x in the low bits, and
+it shows that front faces are the reverse of the strips' even/odd order.
+
+`EternalSonataReprise-Companion/tools/extract_maps.py` renders the walk
+meshes into per area map images with a world to pixel transform.
+
 ---
 
 ## 4. Other formats

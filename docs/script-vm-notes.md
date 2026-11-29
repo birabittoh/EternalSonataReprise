@@ -692,3 +692,101 @@ the function pointer, handle stored at `img+0x3568`, killed via builtin 9 at
 hook in `src/engine/overworld_system.cpp` scales the vector by
 `30 / byte_82465F90` when the caller's ip points at `86 01 01 7e`; one-shot
 placements through the same native are left alone.
+
+## 9. Field areas: objects, events, hit volumes
+
+What a `cfdata/<area>.e` places and how the player reaches it.
+`EternalSonataReprise-Companion/tools/extract_map_entities.py` implements this
+section. Symbol numbers are the 360's; `lib.e` exports are `table 2` of its
+block2 (`{symbol, image offset}`).
+
+### Objects
+
+The area's setup functions (one per chapter range, picked by comparing the
+scenario counter, symbol 500) create objects with `lib.e` exports and place
+them with export 15:
+
+| export | args (first pushed last) | what |
+|---|---|---|
+| 20049 | (obj, model) | character, native 1062 kind 2 |
+| 20050 | (obj, model) | field enemy; its type 13 handler calls 20072 (battle) |
+| 20051 | (obj, model) | prop, kind 8 (save point `etc03_v1`, chest lids, tools) |
+| 20052 | (obj, model, flag) | treasure chest `etc01_v1`; plays the open pose when `flag` is set |
+| 20053 | (obj, model) | static model, kind 0: object 3 is the map itself |
+| 15 | (obj, x, y, z) | native 1036 into `sub_82178A88` |
+
+Native 1036 (`sub_820E9170`) finds the object by `id & 0xFFF` in the list
+at `dword_82440590` and sets its scene position through `sub_82178A88`, the
+setter `EternalSonataSetFieldPosition` uses, so script coordinates are the mod
+API's. An id of class `0xA000` writes the arrival position
+`flt_8243C2A4` instead. The map (object 3) always sits at the origin. Model
+pointers are list B relocations into the bulk; the `NMDL` name at `+16`
+names the model.
+
+### Event records
+
+Native 1008 (`sub_820E8828`, args `(records, count, 0)`) queues a table of
+36 byte records (`sub_820E8090`, list `dword_82440588`). Most handler words
+are zero in the file and filled by the init code at image `0x18`
+(`acc=ptr slot; push; acc=ptr fn; *u32 pop=acc`).
+
+| offset | field |
+|---|---|
+| `+0` | event type |
+| `+4` | flags: bit 0 passes the high id, bit 1 the low id, `0x80` exclusive |
+| `+8` / `+10` | u16 high id (object, `0xFFFF` any) / u16 low id (hit, `0xFFFF` any) |
+| `+12` | handler: image function or `lib.e` export |
+| `+16..+32` | five args handed to the handler |
+
+`sub_820E8378` posts each pending event to matching records. The types seen:
+
+| type | posted by | ids |
+|---|---|---|
+| 6 | `sub_820FE408`, action button | (target object, `0x9000|n` hit or `0xFFFF`) |
+| 7 / 8 / 9 | `sub_820F0CE0`, leader enters / leaves / stands in hit n | (leader 1, `0x9000|n`) |
+| 10 / 11 / 12 | `sub_820F0BB0`, near an object: enter / stay / leave | (object, leader) |
+| 13 | `sub_820F0BB0`, touching a type 4 object | (object, leader) |
+
+Hit bit `i` of the 256 bit contact mask (leader's model, vtable `+248`)
+becomes id `0x9000 | (i + 1)`.
+
+Handlers that classify a record:
+
+| handler | record | meaning |
+|---|---|---|
+| export 151 | 6, `0xC1`, (chest obj, `FFFF`) | open chest: arg 0 is a map callback calling 20080 `(obj, item, name text, flag)` |
+| export 169 | 6, `0xC0`, args (obj, -1, save location) | save point: writes symbol 545 and opens the save menu (native 5020) |
+| export 168 | 10/11/12/6 on the save object | save point glow and recovery |
+| export 143 / 146 | 9 / 8 on hit n, args (`0xA0nn` locator, radius, 0, flag) | sparkle; a nonzero flag hides it once the item under that flag was taken |
+| export 155 | 6, `0xC0`, args (hit, `0xA0nn`, angle, 0, callback) | examine hit n while facing the locator; calls the callback |
+| exports 121..124, 20093, 20100 | 7 `0xC0` or 6 `0xC2` on hit n | area exit: `("XXX00.e", 0xA0nn entry, ...)` |
+| export 125, 171 | 7 on hits 21+ | preload the next area or battle map, not an exit |
+
+Give and service calls reached from handlers: 20080 chest, 20081
+`(item, name text, flag)` give item, 20086 `(gold, flag)` give gold, 20084
+inn (natives 5000/5001 gold, 5011 full heal), 20085 score piece session
+(native 5013, menu mode 3), native 5012 `(shop id)` opens shop `id` (menu mode
+11 through `sub_820E7B38`). 20068 is the message box: arg 6 the speaker name
+text (0 for none), arg 7 the line, both native 219 `(btx, id)` results.
+Party members speak in NPC handlers too.
+
+### Hit volumes and entry points
+
+Both live in the map model (object 3's `NMDL`), in hundredths of a world
+unit:
+
+* `NCLS`: u16 at `+0`, 64 u16 group ends, u16 count at `+130`, then 48 byte
+  shapes `{u8 shape (1 box, 2 cylinder), u8 n, s16 -1, s16 x, y, z, u16 rx,
+  ry, rz, f32 size[3]}`. Shapes before the last group end (u16 at `+128`) are
+  walls with `n` a material; the rest are hit volumes, `n` being the hit
+  number. Several shapes may share one `n`.
+* `NLC2`: 32 byte records `{char name[16], s16 index, s16 -1, s16 x, y, z,
+  s16 rx, ry, rz}`. `loc_nn` is entry point `0xA0nn`: an exit passing
+  `0xA001` puts the party at the destination's `loc_01`.
+
+`NATR` (collision triangles) uses the same units; its header centre and half
+size bound the walkable area.
+
+Areas with no records are cutscene stages (they only call 20018 / 20090 to
+move on). The `uns` areas build their floors at run time, so their exits and
+chest have no static destination or position.
