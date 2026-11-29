@@ -615,6 +615,13 @@ than reorder the files into the 360's layout.
 (`unk_82420948`) and copies its entry pointers into `dword_82420AFC` (room
 for 512), which code reads at constant slots, through the item icon table
 `word_8202C9C8` and native 1052 (`sub_820EA260`, slot + 1, from scripts).
+The PS3's item icon table is `0x468CDC` (read through `sub_80610` by
+`sub_1D6438`, the counterpart of `sub_821E8F58`), in PS3 slots: icons 1..48
+are the 360's art (only icon 4 is redrawn), 49, 50, 53 and 54 are PS3 entries
+368..371 (the new maces and rods), and 51 and 52 reuse icon 13's slot. The
+costume items 427..430 have icon 0. Past 54 the table no longer mirrors the
+360's portrait run.
+
 Matching every entry by content (effects by their sections, textures by
 their decoded image) gives the PS3 layout:
 
