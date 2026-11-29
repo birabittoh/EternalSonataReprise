@@ -50,6 +50,7 @@
 #include "eternalsonata_piano_music_api.h"
 #include "eternalsonata_save_api.h"
 #include "native_renderer.h"
+#include "ui_text.h"
 
 #ifndef ETERNALSONATA_VERSION
 #define ETERNALSONATA_VERSION ""
@@ -91,6 +92,8 @@ namespace eternalsonata {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+rcomp::rexglue::Strings LocalizedStrings();
 
 constexpr const char* kCharIds[] = {"allegretto", "polka",   "beat",     "frederic", "viola",
                                     "salsa",      "jazz",    "falsetto", "claves",   "march"};
@@ -150,6 +153,7 @@ struct State {
   std::mutex mu;
   rex::Runtime* runtime = nullptr;
   std::unique_ptr<rcomp::rexglue::Companion> companion;
+  int strings_language = -1;
   std::filesystem::path counters_path;
 
   // Persisted. latched: milestone id -> first seen (unix). counters: counted
@@ -728,7 +732,14 @@ void Tick() {
       Poll();
     }
   }
-  if (g->companion) g->companion->OnFrame();
+  if (g->companion) {
+    // The interface language can change while the game runs.
+    if (const int language = IntroLanguage(); language != g->strings_language) {
+      g->strings_language = language;
+      g->companion->SetStrings(LocalizedStrings());
+    }
+    g->companion->OnFrame();
+  }
 }
 
 // Events -------------------------------------------------------------------------
@@ -821,6 +832,38 @@ void Subscribe(rex::system::ModRegistry* reg) {
 }
 
 // Capture: the guest image the present blit samples, one GPU readback per request.
+// The dialog's text from the [settings] table, in the interface language.
+rcomp::rexglue::Strings LocalizedStrings() {
+  auto t = [](const char* key) { return std::string(Tr("settings", key)); };
+  rcomp::rexglue::Strings s;
+  s.title = t("companion_app");
+  s.not_running = t("companion_not_running");
+  s.paired_as = t("companion_paired_as");
+  s.unknown_user = t("companion_unknown_user");
+  s.server_online = t("companion_server_online");
+  s.server_offline = t("companion_server_offline");
+  s.last_sync = t("companion_last_sync");
+  s.last_sync_never = t("companion_last_sync_never");
+  s.shots_left = t("companion_shots_left");
+  s.shots_pending = t("companion_shots_pending");
+  s.last_error = t("companion_last_error");
+  s.unpair = t("companion_unpair");
+  s.contacting = t("companion_contacting");
+  s.cancel = t("companion_cancel");
+  s.expired = t("companion_expired");
+  s.unreachable = t("companion_unreachable");
+  s.intro = t("companion_intro");
+  s.pair = t("companion_pair");
+  s.scan_hint = t("companion_scan_hint");
+  s.expires_in = t("companion_expires_in");
+  s.open_link = t("companion_open_link");
+  s.unlocked = t("companion_unlocked");
+  s.bind_screenshot = t("companion_bind_screenshot");
+  s.bind_screenshot_pad = t("companion_bind_screenshot_pad");
+  s.bind_dialog = t("companion_bind_dialog");
+  return s;
+}
+
 bool CaptureNative(rex::Runtime* runtime, rcomp::rexglue::CapturedFrame& out,
                    std::vector<uint8_t>& pixels) {
   // Only the full image is offered; the pack advertises just that.
@@ -856,6 +899,8 @@ void BindCompanionSystem(rex::Runtime* runtime, rex::ui::ImGuiDrawer* drawer,
   Load();
 
   rcomp::rexglue::Options o;
+  o.strings = LocalizedStrings();
+  g->strings_language = IntroLanguage();
   o.server_url = REXCVAR_GET(companion_server_url);
   o.game_id = "eternalsonata";
   o.game_version = ETERNALSONATA_VERSION[0] ? ETERNALSONATA_VERSION : "dev";
