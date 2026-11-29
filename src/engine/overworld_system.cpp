@@ -19,6 +19,7 @@
 
 #include "area_names.generated.h"
 #include "cutscene_system.h"
+#include "enemy_system.h"
 #include "eternalsonata_hooks_internal.h"
 #include "eternalsonata_overworld_api.h"
 #include "field_player_model_override.h"
@@ -252,6 +253,154 @@ void RefreshFieldCamera() {
   }
 }
 
+// Field objects (docs/script-vm-notes.md §9): a list at dword_82440590,
+// sorted by id, of 368 byte records from sub_820FD578, which caps them at 255.
+constexpr uint32_t kObjectList = 0x82440590u;
+constexpr uint32_t kMaxObjects = 255u;
+constexpr uint32_t kObjectScene = 4u;     // scene node handle
+constexpr uint32_t kObjectId = 8u;        // u16 script id
+constexpr uint32_t kObjectFlags = 12u;    // low nibble: kind passed to native 1062
+constexpr uint32_t kObjectModel = 16u;    // NOBJ / NMDL the object was built from
+constexpr uint32_t kObjectState = 296u;
+constexpr uint32_t kKindEnemy = 4u;       // lib.e export 20050
+constexpr uint32_t kFlagShown = 0x1000u;  // native 1028 sets and clears it
+constexpr uint32_t kStateHidden = 0x200000u;
+// The map object; a new one means a new area and new model addresses.
+constexpr uint32_t kMapObject = 0x8244BAA8u;
+constexpr int kMaxFieldEnemies = 64;
+
+EternalSonataFieldActor g_live_enemies[kMaxFieldEnemies]{};
+int g_live_enemy_count = 0;
+
+struct EnemyTypeCacheEntry {
+  uint32_t model;
+  int32_t type;
+};
+EnemyTypeCacheEntry g_enemy_type_cache[kMaxFieldEnemies]{};
+int g_enemy_type_cache_size = 0;
+uint32_t g_enemy_type_cache_map = 0;
+
+uint32_t LoadGuestU32(uint32_t address) {
+  const auto* ptr = rex::system::kernel_state()->memory()->TranslateVirtual<const uint8_t*>(
+      address);
+  return ptr ? rex::memory::load_and_swap<uint32_t>(ptr) : 0;
+}
+
+uint16_t LoadGuestU16(uint32_t address) {
+  const auto* ptr = rex::system::kernel_state()->memory()->TranslateVirtual<const uint8_t*>(
+      address);
+  return ptr ? rex::memory::load_and_swap<uint16_t>(ptr) : 0;
+}
+
+// The 16 byte name of the model an object was built from, as sub_820EA880
+// accepts it: an NMDL, or an NOBJ holding one behind optional NPAD padding.
+bool ModelName(uint32_t model, char (&name)[16]) {
+  for (int step = 0; step < 4 && model; ++step) {
+    const uint32_t tag = LoadGuestU32(model);
+    if (tag == 0x4E4F424Au) {         // NOBJ
+      model += 8;
+    } else if (tag == 0x4E504144u) {  // NPAD
+      const uint32_t size = LoadGuestU32(model + 4);
+      if (!size) {
+        return false;
+      }
+      model += size;
+    } else if (tag == 0x4E4D444Cu) {  // NMDL
+      const auto* text = rex::system::kernel_state()->memory()->TranslateVirtual<const char*>(
+          model + 16);
+      if (!text) {
+        return false;
+      }
+      std::memcpy(name, text, sizeof(name));
+      return name[0] != 0;
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+// A field enemy wears the model of the battle enemy it stands for, so the
+// first enemy record slot with that model names its type.
+int32_t EnemyTypeOfModel(uint32_t model) {
+  char name[16];
+  if (!ModelName(model, name)) {
+    return -1;
+  }
+  uint32_t count = 0;
+  const uint32_t table = EnemyRecordTable(&count);
+  auto* memory = rex::system::kernel_state()->memory();
+  for (uint32_t record = 0; record < count && record < 512; ++record) {
+    const uint32_t base = table + 80u * record;
+    for (uint32_t slot = 0; slot < 6; ++slot) {
+      const uint32_t text = LoadGuestU32(base + 4 + 4 * slot);
+      const int32_t type = static_cast<int16_t>(LoadGuestU16(base + 28 + 2 * slot));
+      const auto* other = text ? memory->TranslateVirtual<const char*>(text) : nullptr;
+      if (type > 0 && other && std::strncmp(other, name, sizeof(name)) == 0) {
+        return type;
+      }
+    }
+  }
+  return -1;
+}
+
+int32_t CachedEnemyType(uint32_t model) {
+  const uint32_t map = LoadGuestU32(kMapObject);
+  if (map != g_enemy_type_cache_map) {
+    g_enemy_type_cache_map = map;
+    g_enemy_type_cache_size = 0;
+  }
+  for (int i = 0; i < g_enemy_type_cache_size; ++i) {
+    if (g_enemy_type_cache[i].model == model) {
+      return g_enemy_type_cache[i].type;
+    }
+  }
+  const int32_t type = EnemyTypeOfModel(model);
+  if (g_enemy_type_cache_size < kMaxFieldEnemies) {
+    g_enemy_type_cache[g_enemy_type_cache_size++] = {model, type};
+  }
+  return type;
+}
+
+// Field enemies the field draws this frame. sub_820EDC38 draws an object when
+// its shown flag is set and its hidden state bit is clear; a defeated enemy is
+// deleted from the list by lib.e export 20072 through native 1063.
+void RefreshFieldEnemies(bool field) {
+  EternalSonataFieldActor actors[kMaxFieldEnemies];
+  int count = 0;
+  const uint32_t scratch = field ? PositionScratch() : 0;
+  if (scratch) {
+    const auto* vec = rex::system::kernel_state()->memory()->TranslateVirtual<const uint8_t*>(
+        scratch);
+    uint32_t node = LoadGuestU32(kObjectList);
+    for (uint32_t i = 0; node && i < kMaxObjects && count < kMaxFieldEnemies;
+         ++i, node = LoadGuestU32(node)) {
+      const uint32_t flags = LoadGuestU32(node + kObjectFlags);
+      const uint32_t scene = LoadGuestU32(node + kObjectScene);
+      if ((flags & 0xFu) != kKindEnemy || !(flags & kFlagShown) ||
+          (LoadGuestU32(node + kObjectState) & kStateHidden) || !scene ||
+          scene == 0xFFFFFFFFu) {
+        continue;
+      }
+      EternalSonataFieldActor& actor = actors[count];
+      g_get_scene_position(scratch, kSceneManager, scene);
+      const auto position = ReadVector(vec);
+      g_get_scene_forward(scratch, kSceneManager, scene);
+      const auto forward = ReadVector(vec);
+      actor.x = position.x;
+      actor.y = position.y;
+      actor.z = position.z;
+      actor.yaw = std::atan2(forward.x, forward.z);
+      actor.object_id = LoadGuestU16(node + kObjectId);
+      actor.enemy_type = CachedEnemyType(LoadGuestU32(node + kObjectModel));
+      ++count;
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_position_mutex);
+  std::copy(actors, actors + count, g_live_enemies);
+  g_live_enemy_count = count;
+}
+
 void RefreshFieldPosition() {
   uint32_t object = 0;
   auto* host = FieldLeaderHost(&object);
@@ -280,6 +429,7 @@ void RefreshFieldPosition() {
     g_live_object = object;
     g_live_valid = true;
   }
+  RefreshFieldEnemies(scratch && scene && scene != 0xFFFFFFFFu);
   RefreshFieldCamera();
   PostToGuestMainThread([] { RefreshFieldPosition(); });
 }
@@ -734,6 +884,27 @@ extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataGetFieldFacing(
   }
   *out = g_live_facing;
   return ETERNALSONATA_OVERWORLD_OK;
+}
+
+extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataGetFieldEnemies(
+    EternalSonataFieldActor* out, int max) {
+  if (max < 0 || (max > 0 && !out)) {
+    return ETERNALSONATA_OVERWORLD_ERR_INVALID_ARGUMENT;
+  }
+  if (GetRoomPresence().IsBattleActive()) {
+    return ETERNALSONATA_OVERWORLD_ERR_IN_BATTLE;
+  }
+  uint32_t object = 0;
+  if (!FieldLeaderHost(&object)) {
+    return ETERNALSONATA_OVERWORLD_ERR_UNAVAILABLE;
+  }
+  std::lock_guard<std::mutex> lock(g_position_mutex);
+  if (!g_live_valid || g_live_object != object) {
+    return ETERNALSONATA_OVERWORLD_ERR_UNAVAILABLE;
+  }
+  const int count = std::min(max, g_live_enemy_count);
+  std::copy(g_live_enemies, g_live_enemies + count, out);
+  return count;
 }
 
 extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataSetFieldFacing(

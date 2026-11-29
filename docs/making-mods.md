@@ -1446,6 +1446,14 @@ leader is absent during a map transition. A movement mod can call the getter,
 adjust the coordinates, and call the setter each frame while its free movement
 control is active.
 
+`EternalSonataGetFieldEnemies(out, max)` fills up to `max`
+`EternalSonataFieldActor` entries with the field enemies the area shows right
+now: position, yaw (as `EternalSonataFieldFacing::yaw`), script object id and
+enemy type (the battle name id, or -1). Enemies not yet shown or hidden by
+the story are left out, and a defeated one is gone because the game deletes
+it. It returns the count, or the same errors as the position getter. The list
+is sampled once per guest frame, so calling it a few times a second is cheap.
+
 `EternalSonataSetFieldCollisionEnabled(0)` stops the field colliders from
 resolving movement, so any position is accepted and characters keep their own
 height instead of being snapped to the floor;

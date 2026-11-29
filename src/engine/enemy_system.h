@@ -27,4 +27,10 @@ void EnemySystemTick();
 // already folds in mod overrides and the player's multiplier.
 int32_t ScaleEnemyDamage(uint32_t slot, int32_t damage);
 
+// The 80 byte enemy records the battle reads (off_82024100, or the PS3's in
+// PS3 mode; see ps3_enemies.cpp) and how many there are. Record n - 1 is
+// encounter n: up to three slots of two alternative models (char* at +4, by
+// slot then alternative), and the matching 1-based name ids as u16 at +28.
+uint32_t EnemyRecordTable(uint32_t* count);
+
 }  // namespace eternalsonata

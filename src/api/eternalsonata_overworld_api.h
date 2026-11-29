@@ -97,6 +97,28 @@ typedef struct EternalSonataFieldFacing {
 // EternalSonataGetFieldPosition.
 typedef int (*EternalSonataGetFieldFacingFn)(EternalSonataFieldFacing* out);
 
+// One field enemy: the wandering monster that starts a battle when touched.
+typedef struct EternalSonataFieldActor {
+  float x, y, z;      // world position, same space as EternalSonataGetFieldPosition
+  float yaw;          // same convention as EternalSonataFieldFacing::yaw
+  int32_t object_id;  // the script object id, stable while the area is loaded
+  int32_t enemy_type; // enemy type id when known, else -1
+} EternalSonataFieldActor;
+
+// Fills up to `max` live field enemies of the current area; returns how many,
+// or a negative error with the same availability rules as
+// EternalSonataGetFieldPosition (UNAVAILABLE during a transition, IN_BATTLE in battle).
+//
+// Listed are the objects an area script created as field enemies (lib.e
+// export 20050) that the field draws this frame: not yet shown or hidden by
+// the story means not listed, and a defeated enemy is deleted by the game and
+// so is gone too. enemy_type is the enemy's name id, the type
+// EternalSonataEnemyStats::name_id reports in battle, found by matching the
+// field model against the battle's enemy records; the encounter the touch
+// starts may hold other types as well. Sampled once per guest frame, so a
+// result can be a frame old.
+typedef int (*EternalSonataGetFieldEnemiesFn)(EternalSonataFieldActor* out, int max);
+
 // Turns the field leader, by writing the euler rotation triple (radians) that
 // EternalSonataFieldFacing::rotation reports; to aim by yaw alone, pass
 // {0, yaw, 0}. Applied on the next guest main thread frame.

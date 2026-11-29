@@ -723,6 +723,47 @@ API's. An id of class `0xA000` writes the arrival position
 pointers are list B relocations into the bulk; the `NMDL` name at `+16`
 names the model.
 
+### Field enemies
+
+The exports are thin wrappers over native 1062 (`sub_820EA880`,
+`(obj, kind, model, 0)`); 20050 passes kind 4. `sub_820FD578` allocates the
+368 byte object (at most 255, pointers at map manager `+1532`, count at
+`+1472`) and `sub_820EE7D8` links it into `dword_82440590`, sorted by id:
+
+| offset | field |
+|---|---|
+| `+0` | next object |
+| `+4` | scene node handle (`-1` when the model failed to load) |
+| `+8` | u16 script id |
+| `+12` | flags; low nibble is the kind (1 leader, 2 character, 4 enemy, 8 prop) |
+| `+16` | the `NOBJ` / `NMDL` it was built from |
+| `+20` | scene node type (1 model, 4 camera) |
+| `+296` | state bits |
+
+The draw step `sub_820EDC38` draws an object when flags bit `0x1000` is set
+and state bit `0x200000` is clear. Native 1028 `(obj, on)` is show / hide: it
+sets or clears `0x1000` together with `0x8000000`, and the touch test
+`sub_820F0BB0` needs one of those two, so a hidden enemy cannot start a
+battle either. That test posts event 13 for the first kind 4 object whose
+cylinder overlaps the leader's.
+
+The touch handler calls export 20072 `(obj, encounter, 3, 1)`, the encounter
+picked by native 114 (`rand() % n`) from a u32 table the handler copies into
+a local. 20072 starts the battle through native 1137 (`sub_820FDB80`); on a
+win it deletes the object with native 1063 (`sub_820EAD70`), so a defeated
+enemy leaves the list. Re-entering the area runs the setup again.
+
+Encounter n is record `n - 1` of `off_82024100` (`sub_821A0628`): six model
+name pointers at `+4`, three slots of two alternatives (`+4 + 8 * slot + 4 *
+alternative`, `sub_821BD480`), and the matching 1-based enemy name ids as u16
+at `+28`, which name through `0x82332D90` as `id - 1`. A field enemy wears the
+model of the battle enemy it stands for (`em19_v1` is Raider Pirate in both).
+
+`EternalSonataGetFieldEnemies` (`src/engine/overworld_system.cpp`) samples
+the list once per guest frame: kind 4, drawn by the rule above, position and
+forward from the scene node, type from the first record slot with the same
+model.
+
 ### Event records
 
 Native 1008 (`sub_820E8828`, args `(records, count, 0)`) queues a table of

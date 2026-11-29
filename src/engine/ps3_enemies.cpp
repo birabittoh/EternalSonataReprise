@@ -8,6 +8,7 @@
 // guest copy of the PS3's.
 
 #include "generated/eternalsonata_init.h"
+#include "enemy_system.h"
 #include "target.h"
 
 #include <array>
@@ -96,3 +97,19 @@ void EternalSonataPs3EnemyTable(PPCRegister& r11) {
   if (g_table)
     r11.u64 = g_table;
 }
+
+namespace eternalsonata {
+
+uint32_t EnemyRecordTable(uint32_t* count) {
+  if (IsPs3Target()) {
+    std::call_once(g_once, BuildTable);
+    if (g_table) {
+      *count = static_cast<uint32_t>(kEnemyCount);
+      return g_table;
+    }
+  }
+  *count = 281;
+  return 0x82024100u;
+}
+
+}  // namespace eternalsonata
