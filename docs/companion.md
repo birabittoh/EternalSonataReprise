@@ -87,10 +87,9 @@ if (rcomp_mod_resolve(&api) == 0) {  // nonzero: missing symbol or ABI mismatch
 }
 ```
 
-Ids a mod sends that are not in the pack are accepted by the server only if the
-pack lists them, so a mod normally pairs with its own companion pack entry.
-`rcomp_mod_resolve` fails harmlessly when the game has the integration disabled
-at build time.
+Only ids the pack lists show up in the app, so a mod pairs with its own entry in
+the companion pack. The optional members of `rcomp_mod_api` (request handlers,
+screenshot variants, `set_playing`) are NULL when the game's client is older.
 
 ## Implementation
 
@@ -100,3 +99,7 @@ the event handlers run on the guest frame tick, and the battle outcome edge
 detector runs every frame. Screenshots use `RequestPresentCapture` in
 `native_renderer_frame.cpp`: one GPU readback of the guest image the present
 blit samples (before the host overlays), picked up a few frames later.
+
+Screenshot variants: only `full` (the guest image without host overlays) is
+produced. The game answers the app's `party` request (members, levels, HP) from
+a snapshot refreshed once per second.
