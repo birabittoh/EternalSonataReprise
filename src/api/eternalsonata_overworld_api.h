@@ -119,6 +119,12 @@ typedef struct EternalSonataFieldActor {
 // result can be a frame old.
 typedef int (*EternalSonataGetFieldEnemiesFn)(EternalSonataFieldActor* out, int max);
 
+// Fills up to `max` live field NPCs of the current area (objects made by lib.e
+// export 20049 that the field draws this frame), leaving out the leader and
+// party members. object_id is the script id, enemy_type is -1. Same return
+// values and sampling as EternalSonataGetFieldEnemies.
+typedef int (*EternalSonataGetFieldNpcsFn)(EternalSonataFieldActor* out, int max);
+
 // Turns the field leader, by writing the euler rotation triple (radians) that
 // EternalSonataFieldFacing::rotation reports; to aim by yaw alone, pass
 // {0, yaw, 0}. Applied on the next guest main thread frame.

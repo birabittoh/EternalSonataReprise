@@ -1454,6 +1454,10 @@ the story are left out, and a defeated one is gone because the game deletes
 it. It returns the count, or the same errors as the position getter. The list
 is sampled once per guest frame, so calling it a few times a second is cheap.
 
+`EternalSonataGetFieldNpcs(out, max)` is the same for the area's characters
+(lib.e export 20049): shown, not hidden, and neither the leader nor a party
+member. `object_id` is the script id, `enemy_type` is always -1.
+
 `EternalSonataSetFieldCollisionEnabled(0)` stops the field colliders from
 resolving movement, so any position is accepted and characters keep their own
 height instead of being snapped to the floor;

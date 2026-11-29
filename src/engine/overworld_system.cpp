@@ -262,6 +262,7 @@ constexpr uint32_t kObjectId = 8u;        // u16 script id
 constexpr uint32_t kObjectFlags = 12u;    // low nibble: kind passed to native 1062
 constexpr uint32_t kObjectModel = 16u;    // NOBJ / NMDL the object was built from
 constexpr uint32_t kObjectState = 296u;
+constexpr uint32_t kKindCharacter = 2u;   // lib.e export 20049
 constexpr uint32_t kKindEnemy = 4u;       // lib.e export 20050
 constexpr uint32_t kFlagShown = 0x1000u;  // native 1028 sets and clears it
 constexpr uint32_t kStateHidden = 0x200000u;
@@ -271,6 +272,10 @@ constexpr int kMaxFieldEnemies = 64;
 
 EternalSonataFieldActor g_live_enemies[kMaxFieldEnemies]{};
 int g_live_enemy_count = 0;
+
+constexpr int kMaxFieldNpcs = 64;
+EternalSonataFieldActor g_live_npcs[kMaxFieldNpcs]{};
+int g_live_npc_count = 0;
 
 struct EnemyTypeCacheEntry {
   uint32_t model;
@@ -362,27 +367,66 @@ int32_t CachedEnemyType(uint32_t model) {
   return type;
 }
 
-// Field enemies the field draws this frame. sub_820EDC38 draws an object when
-// its shown flag is set and its hidden state bit is clear; a defeated enemy is
-// deleted from the list by lib.e export 20072 through native 1063.
-void RefreshFieldEnemies(bool field) {
-  EternalSonataFieldActor actors[kMaxFieldEnemies];
-  int count = 0;
+// Character slot -> cached model handle (see field_player_model_override.cpp).
+// A kind 2 object built from one of these models is a party member.
+constexpr uint32_t kPartyModelSlots[10] = {
+    0x82420AFCu, 0x82420B00u, 0x82420B04u, 0x82420B08u, 0x82420B0Cu,
+    0x82420B10u, 0x82420B14u, 0x82420B18u, 0x82420B20u, 0x82420B1Cu,
+};
+
+bool IsPartyModel(uint32_t model) {
+  if (!model) {
+    return false;
+  }
+  char name[16];
+  const bool named = ModelName(model, name);
+  for (const uint32_t slot : kPartyModelSlots) {
+    const uint32_t party = LoadGuestU32(slot);
+    if (!party) {
+      continue;
+    }
+    char party_name[16];
+    if (party == model ||
+        (named && ModelName(party, party_name) &&
+         std::strncmp(name, party_name, sizeof(name)) == 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Field enemies and NPCs the field draws this frame. sub_820EDC38 draws an
+// object when its shown flag is set and its hidden state bit is clear; a
+// defeated enemy is deleted from the list by lib.e export 20072 through native
+// 1063. Kind 1 is the leader, so characters here exclude it; party members
+// that a script places as kind 2 are told apart by their model.
+void RefreshFieldActors(bool field) {
+  EternalSonataFieldActor enemies[kMaxFieldEnemies];
+  EternalSonataFieldActor npcs[kMaxFieldNpcs];
+  int enemy_count = 0;
+  int npc_count = 0;
   const uint32_t scratch = field ? PositionScratch() : 0;
   if (scratch) {
     const auto* vec = rex::system::kernel_state()->memory()->TranslateVirtual<const uint8_t*>(
         scratch);
+    const uint32_t leader = FieldLeader();
     uint32_t node = LoadGuestU32(kObjectList);
-    for (uint32_t i = 0; node && i < kMaxObjects && count < kMaxFieldEnemies;
-         ++i, node = LoadGuestU32(node)) {
+    for (uint32_t i = 0; node && i < kMaxObjects; ++i, node = LoadGuestU32(node)) {
       const uint32_t flags = LoadGuestU32(node + kObjectFlags);
       const uint32_t scene = LoadGuestU32(node + kObjectScene);
-      if ((flags & 0xFu) != kKindEnemy || !(flags & kFlagShown) ||
+      const uint32_t kind = flags & 0xFu;
+      const bool enemy = kind == kKindEnemy && enemy_count < kMaxFieldEnemies;
+      const bool npc = kind == kKindCharacter && npc_count < kMaxFieldNpcs && node != leader;
+      if ((!enemy && !npc) || !(flags & kFlagShown) ||
           (LoadGuestU32(node + kObjectState) & kStateHidden) || !scene ||
           scene == 0xFFFFFFFFu) {
         continue;
       }
-      EternalSonataFieldActor& actor = actors[count];
+      const uint32_t model = LoadGuestU32(node + kObjectModel);
+      if (npc && IsPartyModel(model)) {
+        continue;
+      }
+      EternalSonataFieldActor& actor = enemy ? enemies[enemy_count] : npcs[npc_count];
       g_get_scene_position(scratch, kSceneManager, scene);
       const auto position = ReadVector(vec);
       g_get_scene_forward(scratch, kSceneManager, scene);
@@ -392,13 +436,15 @@ void RefreshFieldEnemies(bool field) {
       actor.z = position.z;
       actor.yaw = std::atan2(forward.x, forward.z);
       actor.object_id = LoadGuestU16(node + kObjectId);
-      actor.enemy_type = CachedEnemyType(LoadGuestU32(node + kObjectModel));
-      ++count;
+      actor.enemy_type = enemy ? CachedEnemyType(model) : -1;
+      ++(enemy ? enemy_count : npc_count);
     }
   }
   std::lock_guard<std::mutex> lock(g_position_mutex);
-  std::copy(actors, actors + count, g_live_enemies);
-  g_live_enemy_count = count;
+  std::copy(enemies, enemies + enemy_count, g_live_enemies);
+  g_live_enemy_count = enemy_count;
+  std::copy(npcs, npcs + npc_count, g_live_npcs);
+  g_live_npc_count = npc_count;
 }
 
 void RefreshFieldPosition() {
@@ -429,7 +475,7 @@ void RefreshFieldPosition() {
     g_live_object = object;
     g_live_valid = true;
   }
-  RefreshFieldEnemies(scratch && scene && scene != 0xFFFFFFFFu);
+  RefreshFieldActors(scratch && scene && scene != 0xFFFFFFFFu);
   RefreshFieldCamera();
   PostToGuestMainThread([] { RefreshFieldPosition(); });
 }
@@ -904,6 +950,27 @@ extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataGetFieldEnemies(
   }
   const int count = std::min(max, g_live_enemy_count);
   std::copy(g_live_enemies, g_live_enemies + count, out);
+  return count;
+}
+
+extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataGetFieldNpcs(
+    EternalSonataFieldActor* out, int max) {
+  if (max < 0 || (max > 0 && !out)) {
+    return ETERNALSONATA_OVERWORLD_ERR_INVALID_ARGUMENT;
+  }
+  if (GetRoomPresence().IsBattleActive()) {
+    return ETERNALSONATA_OVERWORLD_ERR_IN_BATTLE;
+  }
+  uint32_t object = 0;
+  if (!FieldLeaderHost(&object)) {
+    return ETERNALSONATA_OVERWORLD_ERR_UNAVAILABLE;
+  }
+  std::lock_guard<std::mutex> lock(g_position_mutex);
+  if (!g_live_valid || g_live_object != object) {
+    return ETERNALSONATA_OVERWORLD_ERR_UNAVAILABLE;
+  }
+  const int count = std::min(max, g_live_npc_count);
+  std::copy(g_live_npcs, g_live_npcs + count, out);
   return count;
 }
 

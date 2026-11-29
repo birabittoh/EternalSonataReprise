@@ -93,6 +93,7 @@ ES_API(EternalSonataCopyFlags);
 ES_API(EternalSonataAreFlagsAvailable);
 
 ES_API(EternalSonataGetFieldEnemies);
+ES_API(EternalSonataGetFieldNpcs);
 
 namespace eternalsonata {
 namespace {
@@ -187,6 +188,7 @@ struct State {
 
   struct ActorSnap {
     int32_t id;
+    bool npc;
     float x, z, yaw;
     bool has_yaw;
   };
@@ -218,6 +220,12 @@ struct State {
   bool fetch_requested = false;
   Clock::time_point next_fetch{};
   int last_ignored[3] = {0, 0, 0};
+
+  // Goals reached since the last auto shot; one shot is taken for the batch.
+  std::vector<std::string> shot_pending;
+  Clock::time_point shot_since{};
+  Clock::time_point shot_next_try{};
+  Clock::time_point shot_last{};
 };
 
 State* g = nullptr;
@@ -271,6 +279,14 @@ void Save(bool force) {
   std::filesystem::rename(tmp, g->counters_path, ec);
 }
 
+// Milestones the catalogue dropped; the server warns on unknown ids.
+void DropRetired() {
+  for (const char* id : {"photo_first", "photo_developed", "photo_album_full"}) {
+    g->latched.erase(id);
+    g->maxes.erase(id);
+  }
+}
+
 void Load() {
   std::ifstream f(g->counters_path, std::ios::binary);
   if (!f) return;
@@ -290,6 +306,7 @@ void Load() {
   read("counters", g->counters);
   read("maxes", g->maxes);
   read("area_time", g->area_time);
+  DropRetired();
   auto it = root.obj.find("areas");
   if (it != root.obj.end() && it->second.kind == Json::kArr)
     for (const auto& a : it->second.arr)
@@ -298,17 +315,64 @@ void Load() {
 
 // Reporting ----------------------------------------------------------------------
 
-void AutoShot(const char* id, const char* caption) {
-  if (InLoadWindow()) return;
-  const std::string trigger = std::string("milestone:") + id;
-  rcomp_request_screenshot(RCOMP_SHOT_AUTO, trigger.c_str(), caption);
+// Shots are only for goals reached while actually playing: saves loading and the
+// title screen replay old progress and must stay silent. g->mu held.
+void NoteGoal(const std::string& id) {
+  if (g->playing != 1 || InLoadWindow()) return;
+  for (const auto& p : g->shot_pending)
+    if (p == id) return;
+  if (g->shot_pending.empty()) g->shot_since = Clock::now();
+  g->shot_pending.push_back(id);
+}
+
+std::string GoalTitle(const std::string& id) {
+  if (id == "encore_1") return "Encore begins";
+  if (id == "game_clear") return "The Curtain Falls";
+  if (id == "piano_all") return "All piano pieces unlocked";
+  std::string s = id;
+  for (char& c : s)
+    if (c == '_') c = ' ';
+  return s;
+}
+
+// Coalesces goals within a second into one shot. The client allows one auto shot
+// per 30 s, so a batch waits for the gap and is dropped once it is stale. g->mu held.
+void FlushGoalShot() {
+  if (g->shot_pending.empty()) return;
+  const auto now = Clock::now();
+  if (g->playing != 1 || InLoadWindow() || now - g->shot_since > std::chrono::seconds(45)) {
+    g->shot_pending.clear();
+    return;
+  }
+  if (now - g->shot_since < std::chrono::seconds(1) || now < g->shot_next_try) return;
+  if (now - g->shot_last < std::chrono::seconds(30)) {
+    g->shot_next_try = g->shot_last + std::chrono::seconds(30);
+    return;
+  }
+  std::string caption = GoalTitle(g->shot_pending[0]);
+  const size_t n = g->shot_pending.size();
+  if (n == 2) caption += " and " + GoalTitle(g->shot_pending[1]);
+  else if (n > 2) caption += ", " + GoalTitle(g->shot_pending[1]) + " and " + std::to_string(n - 2) + " more";
+  const std::string trigger = "milestone:" + g->shot_pending[0];
+  const int rc = rcomp_request_screenshot(RCOMP_SHOT_AUTO, trigger.c_str(), caption.c_str());
+  if (rc == RCOMP_OK) {
+    g->shot_last = now;
+    g->shot_pending.clear();
+  } else if (rc == RCOMP_ERR_RATE || rc == RCOMP_ERR_LIMIT) {
+    g->shot_next_try = now + std::chrono::seconds(2);
+  } else {
+    g->shot_pending.clear();  // unpaired or invalid: nothing to wait for
+  }
 }
 
 // Sticky: once done it is never sent as false again. Returns true on the first
 // time. g->mu held.
 bool Latch(const std::string& id, int progress = 0) {
   auto [it, added] = g->latched.emplace(id, NowUnix());
-  if (added) g->dirty = true;
+  if (added) {
+    g->dirty = true;
+    NoteGoal(id);
+  }
   rcomp_set_milestone(id.c_str(), 1, progress);
   return added;
 }
@@ -319,6 +383,7 @@ bool Counter(const std::string& id, int64_t value, int64_t total) {
   if (value > best) {
     best = value;
     g->dirty = true;
+    NoteGoal(id);
   }
   const bool done = best >= total || g->latched.count(id);
   if (done) return Latch(id, static_cast<int>(std::min(best, total)));
@@ -435,7 +500,8 @@ void UpdateLabel(bool playing, int chapter, int encore) {
 // no position yet goes out label only. g->mu held.
 constexpr std::chrono::milliseconds kLocationInterval{100};
 
-constexpr int kMaxActors = 32;
+// Matches RC_MAX_ACTORS in the client and MAX_ACTORS in the server.
+constexpr int kMaxActors = 96;
 
 // An empty list means "none here", as opposed to never reporting them. g->mu held.
 void ClearActors() {
@@ -444,7 +510,7 @@ void ClearActors() {
   g->actors_sent = true;
 }
 
-// Field enemies on the current map, sent only when one appeared, vanished or
+// Field enemies and NPCs on the current map, sent only when one appeared, vanished or
 // moved past the player's thresholds. g->mu held.
 void UpdateActors(bool field) {
   constexpr float kMoveThreshold = 0.05f;
@@ -453,11 +519,14 @@ void UpdateActors(bool field) {
   std::vector<State::ActorSnap> cur;
   if (field) {
     EternalSonataFieldActor buf[kMaxActors];
-    const int n = EternalSonataGetFieldEnemies(buf, kMaxActors);
-    for (int i = 0; i < std::min(n, kMaxActors); ++i) {
-      if (!std::isfinite(buf[i].x) || !std::isfinite(buf[i].z)) continue;
-      const bool has_yaw = std::isfinite(buf[i].yaw);
-      cur.push_back({buf[i].object_id, buf[i].x, buf[i].z, has_yaw ? buf[i].yaw : 0.0f, has_yaw});
+    for (const bool npc : {false, true}) {
+      const int room = kMaxActors - static_cast<int>(cur.size());
+      const int n = npc ? EternalSonataGetFieldNpcs(buf, room) : EternalSonataGetFieldEnemies(buf, room);
+      for (int i = 0; i < std::min(n, room); ++i) {
+        if (!std::isfinite(buf[i].x) || !std::isfinite(buf[i].z)) continue;
+        const bool has_yaw = std::isfinite(buf[i].yaw);
+        cur.push_back({buf[i].object_id, npc, buf[i].x, buf[i].z, has_yaw ? buf[i].yaw : 0.0f, has_yaw});
+      }
     }
   }
   bool changed = !g->actors_sent || cur.size() != g->last_actors.size();
@@ -481,7 +550,8 @@ void UpdateActors(bool field) {
   for (const auto& a : cur) ids.push_back(std::to_string(a.id));
   rcomp_actor out[kMaxActors];
   for (size_t i = 0; i < cur.size(); ++i)
-    out[i] = {ids[i].c_str(), cur[i].x, cur[i].z, cur[i].yaw, cur[i].has_yaw ? 1 : 0, "enemy", nullptr};
+    out[i] = {ids[i].c_str(), cur[i].x, cur[i].z, cur[i].yaw, cur[i].has_yaw ? 1 : 0,
+              cur[i].npc ? "npc" : "enemy", nullptr};
   rcomp_set_actors(out, static_cast<int>(cur.size()));
   g->last_actors = std::move(cur);
   g->actors_sent = true;
@@ -625,6 +695,7 @@ void SyncWithServer() {
   }
   g->seed_pending = false;
   g->dirty = true;
+  DropRetired();
   ReplayPersisted();
   REXLOG_INFO("[companion] server state merged: {} milestones, {} stats raised", r.milestones, r.stats);
 }
@@ -676,7 +747,7 @@ void Poll() {
     for (const int n : {1, 3}) {
       const std::string id = "encore_" + std::to_string(n);
       if (encore >= n) {
-        if (Latch(id) && n == 1) AutoShot("encore_1", "Encore begins");
+        Latch(id);
       } else if (g->latched.count(id)) {
         Latch(id);
       } else {
@@ -697,8 +768,8 @@ void Poll() {
   g->game_clear_check = false;
   if (!g->latched.count("game_clear") && !clear) {
     rcomp_set_milestone("game_clear", 0, 0);
-  } else if (Latch("game_clear") && clear) {
-    AutoShot("game_clear", "The Curtain Falls");
+  } else {
+    Latch("game_clear");
   }
 
   // Party.
@@ -763,7 +834,7 @@ void Poll() {
       if (g->latched.count(piece.id)) ++latched;
     }
     rcomp_set_stat_i64("piano_unlocked", saved);
-    if (Counter("piano_all", latched, 7)) AutoShot("piano_all", "All piano pieces unlocked");
+    Counter("piano_all", latched, 7);
   }
 
   // Music.
@@ -785,20 +856,13 @@ void Poll() {
   const int photos = EternalSonataGetPhotoCount();
   if (photos >= 0) {
     rcomp_set_stat_i64("photos_in_album", photos);
-    Counter("photo_album_full", photos, ETERNALSONATA_PHOTO_CAPACITY);
-    if (photos >= 1) Latch("photo_first");
     EternalSonataPhoto album[ETERNALSONATA_PHOTO_CAPACITY];
     const int n = EternalSonataGetPhotos(album, ETERNALSONATA_PHOTO_CAPACITY);
-    bool developed = false;
     bool best = false;
-    for (int i = 0; i < std::min(n, ETERNALSONATA_PHOTO_CAPACITY); ++i) {
-      developed |= album[i].is_developed == 1;
+    for (int i = 0; i < std::min(n, ETERNALSONATA_PHOTO_CAPACITY); ++i)
       best |= album[i].rank == ETERNALSONATA_PHOTO_RANK_BEST;
-    }
-    if (developed) Latch("photo_developed");
     if (best) Latch("photo_best");
-    for (const char* id : {"photo_first", "photo_developed", "photo_best"})
-      if (!g->latched.count(id)) rcomp_set_milestone(id, 0, 0);
+    else if (!g->latched.count("photo_best")) rcomp_set_milestone("photo_best", 0, 0);
   }
 
   // Plain stats.
@@ -865,6 +929,7 @@ void Tick() {
     std::lock_guard<std::mutex> lock(g->mu);
     BattleEdges();
     AccumulateAreaTime();
+    FlushGoalShot();
     const auto now = Clock::now();
     if (g_poll_now.exchange(false) || now >= g->next_poll) {
       g->next_poll = now + std::chrono::seconds(1);
@@ -919,12 +984,10 @@ void Subscribe(rex::system::ModRegistry* reg) {
   on(ETERNALSONATA_CUTSCENE_EVENT_ENDED, [](const P&) { Count("cutscenes_watched"); });
   on(ETERNALSONATA_PHOTO_EVENT_ADDED, [](const P&) {
     Count("photos_taken");
-    Latch("photo_first");
     g_poll_now = true;
   });
   on(ETERNALSONATA_PHOTO_EVENT_DEVELOPED, [](const P&) {
     Count("photos_developed");
-    Latch("photo_developed");
     g_poll_now = true;
   });
   on(ETERNALSONATA_OVERWORLD_EVENT_AREA_ENTERED, [](const P& p) {
