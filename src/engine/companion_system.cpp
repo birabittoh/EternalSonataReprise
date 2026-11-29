@@ -89,6 +89,10 @@ ES_API(EternalSonataIsPartyAvailable);
 ES_API(EternalSonataGetPlayTime);
 ES_API(EternalSonataGetFieldPosition);
 ES_API(EternalSonataGetFieldFacing);
+ES_API(EternalSonataCopyFlags);
+ES_API(EternalSonataAreFlagsAvailable);
+
+ES_API(EternalSonataGetFieldEnemies);
 
 namespace eternalsonata {
 namespace {
@@ -180,6 +184,14 @@ struct State {
   float last_location_yaw = 0;
   bool last_location_has_yaw = false;
   bool last_location_placed = false;
+
+  struct ActorSnap {
+    int32_t id;
+    float x, z, yaw;
+    bool has_yaw;
+  };
+  std::vector<ActorSnap> last_actors;
+  bool actors_sent = false;
   bool battle_active = false;
   bool outcome_seen = false;
   bool was_available = false;
@@ -423,7 +435,72 @@ void UpdateLabel(bool playing, int chapter, int encore) {
 // no position yet goes out label only. g->mu held.
 constexpr std::chrono::milliseconds kLocationInterval{100};
 
-void UpdateLocation() {
+constexpr int kMaxActors = 32;
+
+// An empty list means "none here", as opposed to never reporting them. g->mu held.
+void ClearActors() {
+  rcomp_set_actors(nullptr, 0);
+  g->last_actors.clear();
+  g->actors_sent = true;
+}
+
+// Field enemies on the current map, sent only when one appeared, vanished or
+// moved past the player's thresholds. g->mu held.
+void UpdateActors(bool field) {
+  constexpr float kMoveThreshold = 0.05f;
+  constexpr float kTurnThreshold = 3.0f * 3.14159265f / 180.0f;
+  constexpr float kTwoPi = 6.2831853f;
+  std::vector<State::ActorSnap> cur;
+  if (field) {
+    EternalSonataFieldActor buf[kMaxActors];
+    const int n = EternalSonataGetFieldEnemies(buf, kMaxActors);
+    for (int i = 0; i < std::min(n, kMaxActors); ++i) {
+      if (!std::isfinite(buf[i].x) || !std::isfinite(buf[i].z)) continue;
+      const bool has_yaw = std::isfinite(buf[i].yaw);
+      cur.push_back({buf[i].object_id, buf[i].x, buf[i].z, has_yaw ? buf[i].yaw : 0.0f, has_yaw});
+    }
+  }
+  bool changed = !g->actors_sent || cur.size() != g->last_actors.size();
+  for (size_t i = 0; !changed && i < cur.size(); ++i) {
+    const auto* old = &g->last_actors[0];
+    for (const auto& o : g->last_actors) {
+      if (o.id == cur[i].id) {
+        old = &o;
+        break;
+      }
+    }
+    const float dx = cur[i].x - old->x;
+    const float dz = cur[i].z - old->z;
+    changed = old->id != cur[i].id || dx * dx + dz * dz >= kMoveThreshold * kMoveThreshold ||
+              cur[i].has_yaw != old->has_yaw ||
+              (cur[i].has_yaw && std::fabs(std::remainder(cur[i].yaw - old->yaw, kTwoPi)) > kTurnThreshold);
+  }
+  if (!changed) return;
+  std::vector<std::string> ids;
+  ids.reserve(cur.size());
+  for (const auto& a : cur) ids.push_back(std::to_string(a.id));
+  rcomp_actor out[kMaxActors];
+  for (size_t i = 0; i < cur.size(); ++i)
+    out[i] = {ids[i].c_str(), cur[i].x, cur[i].z, cur[i].yaw, cur[i].has_yaw ? 1 : 0, "enemy", nullptr};
+  rcomp_set_actors(out, static_cast<int>(cur.size()));
+  g->last_actors = std::move(cur);
+  g->actors_sent = true;
+}
+
+// Flags 512..2047 of the bank (bytes 64..255) cover every chest flag. The
+// client dedups, and a loaded save swaps the bank silently, so this runs on
+// every poll rather than only on flag events. g->mu held.
+void UpdateFlags() {
+  constexpr int kFirstByte = 64;
+  constexpr int kBytes = 192;
+  if (EternalSonataAreFlagsAvailable() != 1) return;
+  uint8_t bits[kBytes];
+  if (EternalSonataCopyFlags(bits, kFirstByte, kBytes) == ETERNALSONATA_FLAG_OK)
+    rcomp_set_flags(kFirstByte * 8, bits, kBytes);
+}
+
+// Returns whether the player is on the field. g->mu held.
+bool UpdatePlayerLocation() {
   constexpr float kMoveThreshold = 0.05f;
   constexpr float kTurnThreshold = 3.0f * 3.14159265f / 180.0f;
   constexpr float kTwoPi = 6.2831853f;
@@ -443,7 +520,8 @@ void UpdateLocation() {
     const bool heading_changed = has_yaw != g->last_location_has_yaw || turn > kTurnThreshold;
     if (placed && dx * dx + dz * dz < kMoveThreshold * kMoveThreshold && !heading_changed &&
         g->area == g->last_location_area)
-      return;
+      return true;
+    if (g->area_id != g->last_location_id) ClearActors();  // never show the old map's enemies on the new one
     g->last_location_placed = true;
     g->last_location_x = pos.x;
     g->last_location_z = pos.z;
@@ -457,13 +535,17 @@ void UpdateLocation() {
       rcomp_set_location(g->area_id.c_str(), pos.x, pos.z, g->area.c_str());
     }
   } else if (area_changed) {
+    ClearActors();
     g->last_location_placed = false;
     g->last_location_has_yaw = false;
     g->last_location_area = g->area;
     g->last_location_id = g->area_id;
     rcomp_set_location("", 0, 0, g->area.c_str());
   }
+  return field;
 }
+
+void UpdateLocation() { UpdateActors(UpdatePlayerLocation()); }
 
 // Only in gameplay: a battle, a cutscene, or the field with the play clock
 // running (it stops in menus and on the title screen). g->mu held.
@@ -740,6 +822,7 @@ void Poll() {
   UpdatePartySnapshot(party_ok);
   UpdatePlaying(play_time);
   UpdateLocation();
+  UpdateFlags();
   Save(false);
 }
 
@@ -820,6 +903,10 @@ void Subscribe(rex::system::ModRegistry* reg) {
   };
   auto refresh = [](const P&) { g_poll_now = true; };
   on(ETERNALSONATA_FLAG_EVENT_SCENARIO_CHANGED, refresh);
+  on(ETERNALSONATA_FLAG_EVENT_CHANGED, [](const P& p) {
+    if (p.u64 >= 512 && p.u64 < 2048) g_poll_now = true;
+  });
+  on(ETERNALSONATA_FLAG_EVENT_BULK_CHANGED, refresh);
   on(ETERNALSONATA_FLAG_EVENT_ENCORE_COUNT_CHANGED, refresh);
   on(ETERNALSONATA_PIANO_MUSIC_EVENT_UNLOCKED, refresh);
   on(ETERNALSONATA_MUSIC_EVENT_UNLOCKED, refresh);

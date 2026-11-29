@@ -73,6 +73,11 @@ the game logs a warning (`server ignored unknown ids`).
   area id, the x and z of the party leader and which way they are turned).
   It is sampled about ten times a second and sent live only while the map is
   open in the app; otherwise it goes out with the regular sync.
+* The positions of the enemies walking on the current field map (their object
+  id, x and z, and facing), sampled with the same rhythm, so the map in the app
+  can show them while it is open. Nothing is sent off the field.
+* Flags 512 to 2047 of the loaded save (a bitset covering every chest), so the
+  app can tick the chests you opened. It follows whichever save is loaded.
 * Native achievement unlock state (ids 1 to 22). Achievements added by mods are
   not sent.
 * Screenshots: the game image only, never the pairing dialog or other overlays,
