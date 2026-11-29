@@ -566,13 +566,24 @@ void UpdateActors(bool field) {
 // Flags 512..2047 of the bank (bytes 64..255) cover every chest flag. The
 // client dedups, and a loaded save swaps the bank silently, so this runs on
 // every poll rather than only on flag events. g->mu held.
+//
+// Past the bank, 2048 + n says the loaded save holds score piece n: the
+// app's session list needs what is held now, not the latched milestones.
 void UpdateFlags() {
   constexpr int kFirstByte = 64;
-  constexpr int kBytes = 192;
+  constexpr int kBankBytes = 192;
+  constexpr int kHeldFirst = 2048;
+  constexpr int kBytes = kBankBytes + (32 + 1 + 7) / 8;
   if (EternalSonataAreFlagsAvailable() != 1) return;
-  uint8_t bits[kBytes];
-  if (EternalSonataCopyFlags(bits, kFirstByte, kBytes) == ETERNALSONATA_FLAG_OK)
-    rcomp_set_flags(kFirstByte * 8, bits, kBytes);
+  uint8_t bits[kBytes] = {};
+  if (EternalSonataCopyFlags(bits, kFirstByte, kBankBytes) != ETERNALSONATA_FLAG_OK) return;
+  for (int n = 1; n <= 32; ++n) {
+    const int r = EternalSonataIsScorePieceUnlocked(n);
+    if (r < 0) return;
+    const int bit = kHeldFirst + n - kFirstByte * 8;
+    if (r == 1) bits[bit >> 3] |= static_cast<uint8_t>(1u << (bit & 7));
+  }
+  rcomp_set_flags(kFirstByte * 8, bits, kBytes);
 }
 
 // Returns whether the player is on the field. g->mu held.

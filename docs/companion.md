@@ -77,7 +77,10 @@ the game logs a warning (`server ignored unknown ids`).
   id, x and z, and facing), sampled with the same rhythm, so the map in the app
   can show them while it is open. Nothing is sent off the field.
 * Flags 512 to 2047 of the loaded save (a bitset covering every chest), so the
-  app can tick the chests you opened. It follows whichever save is loaded.
+  app can tick the chests you opened and the score piece sessions whose
+  rewards you collected, plus flags 2049 to 2080, one per score piece the
+  loaded save holds, so the session list can tell which pieces you can play.
+  It follows whichever save is loaded.
 * Native achievement unlock state (ids 1 to 22). Achievements added by mods are
   not sent.
 * Screenshots: the game image only, never the pairing dialog or other overlays,
