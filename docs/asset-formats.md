@@ -451,20 +451,41 @@ has no transform of its own. Y is up; the game is right handed
 (`sub_82108180` builds an RH projection), and nearly every field camera looks
 towards -Z, so a map drawn with +X right and -Z up matches the usual framing.
 
-**NATR**: the walk mesh, one to four per area (some repeat the previous
-one's triangles). All triangles face up; walls are its open edges.
+**NATR**: walk meshes, one to four per area, kept in file order in an
+array (count at NMDL `+0x30`, parsed by `sub_821100D8`). All triangles face
+up; walls are the open edges.
 
 ```
 +0x00 'NATR', u32 size
 +0x08 i16 cx, cz, hx, hz    quadtree centre and half extent, 1/64 units
 +0x10 u16 nodes, leaf_refs, tris, verts
-+0x18 u16 0x0400, 6 bytes 0
++0x18 u16 colour scale (/1024; 0 means no colour array), 6 bytes 0
 +0x20 nodes[nodes]          8 bytes: four u16 children, or 0x8000, first, count
       tris[tris]            12 bytes: u16 v0, v1, v2, 0, u16 attribute, u16 0
       verts[verts]          i16 x, y, z, 1/64 units
       leaf_refs[leaf_refs]  u16 triangle indices of the leaves
       pad to 4, u32 colour[verts] (ARGB, probably character lighting)
 ```
+
+**Which NATR a character walks on.** Every field object stands on exactly
+one NATR: the u16 at object `+120` indexes the array (`sub_820E94E8`,
+`sub_820FC890` and the other callers of the ground query `sub_821101A8`).
+Object creation (`sub_820EE7D8`) sets it to 0 and native 1064 `(obj,
+0x8000 | index)` (`sub_820EADE0`) changes it. Area scripts use 1064 mostly on
+field enemies and NPCs, to keep each one on its own patrol strip or a
+simplified copy of the room. The leader (object 1) stays on NATR 0 except in
+cbs01, nis03, xlp01, xlp04, xlp07 and hno01, which move it to NATR 1 or 2
+when an event changes the room. Many areas also carry a never called
+function that sets the leader from its argument; it is shared template code.
+The triangle attribute comes back with each ground hit (`sub_82110820`) but
+the standing test does not look at it, so it does not separate walkable
+from unwalkable floor.
+
+A map must therefore draw only NATR 0 plus whatever 1064 gives object 1.
+Drawing every NATR shows enemy routes as floor: in kzf60 the two narrow
+shapes down the corridor are NATRs 1 and 2 (the patrol strips of enemies
+1026 to 1030) and the plain rectangle around the room is NATR 3 (characters
+1031 to 1033). About half the areas have such extra meshes.
 
 **NLC2**: named locators, 32 byte records: name[16], u16 id, u16 0xFFFF,
 i16 x, y, z (1/64), u16 0, u16 yaw. `loc_NN` are entry points and sit on the
@@ -480,8 +501,8 @@ stored and is found by where the face sections end. Strips use `0xFFFF`
 restarts; the packed normal at `+0x0C` is 10:10:10 with x in the low bits, and
 it shows that front faces are the reverse of the strips' even/odd order.
 
-`EternalSonataReprise-Companion/tools/extract_maps.py` renders the walk
-meshes into per area map images with a world to pixel transform.
+`EternalSonataReprise-Companion/tools/extract_maps.py` renders the leader's
+walk meshes into per area map images with a world to pixel transform.
 
 ---
 
