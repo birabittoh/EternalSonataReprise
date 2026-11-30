@@ -660,9 +660,10 @@ void UpdateAlbum(const EternalSonataPhoto* photos, int n) {
       g->dirty = true;
     }
     if (!g->photo_seen.count(keys[i])) g->photo_seen[keys[i]] = now;
-    // The haze starts at 0.9 on a fresh photo, so rescale it to 0..1.
+    // The album draws the picture at alpha 1 - haze over white paper, so the raw
+    // haze is already the veil's opacity.
     const double develop =
-        p.is_blank ? 1.0 : std::clamp(static_cast<double>(p.development) / 0.9, 0.0, 1.0);
+        p.is_blank ? 1.0 : std::clamp(static_cast<double>(p.development), 0.0, 1.0);
     entries[i] = {keys[i].c_str(), p.score, p.rank, develop, g->photo_times[keys[i]]};
   }
   g->album_adopted = true;
