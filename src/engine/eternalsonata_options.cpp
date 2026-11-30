@@ -3292,10 +3292,6 @@ u32 StockBtxLookup(PPCContext& ctx, u8* base, u32 blob, u32 sid, bool ui_text) {
   return result;
 }
 
-// The BTX id of the Music option's label, which is also the word the Music
-// gallery heads itself with. See achievements_menu::TitleOverrideFor.
-constexpr u32 kMusicLabelSid = 39;
-
 }  // namespace
 
 REX_HOOK_RAW(sub_8223B780) {
@@ -3336,13 +3332,10 @@ REX_HOOK_RAW(sub_8223B780) {
     ctx.r3.u32 = title;
     return;
   }
-  // The screen's own heading. Recognised by what it resolves to rather than by
-  // its id, so the reference string has to be looked up first.
-  if (achievements_menu::WantsTitleSwap(blob) && sid != kMusicLabelSid) {
-    const u32 music = StockBtxLookup(ctx, base, blob, kMusicLabelSid, ui_text);
+  // The screen's own heading, resolved first so its markup can be kept.
+  if (achievements_menu::WantsTitleSwap(blob, sid)) {
     BtxLookupWithNameOverrides(ctx, base, ui_text);
-    if (const u32 heading =
-            achievements_menu::TitleOverrideFor(base, ctx.r3.u32, music)) {
+    if (const u32 heading = achievements_menu::TitleOverrideFor(base, ctx.r3.u32)) {
       ctx.r3.u32 = heading;
     }
     return;

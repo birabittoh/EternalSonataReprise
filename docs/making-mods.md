@@ -420,6 +420,13 @@ Achievement strings reach both the ImGui overlay and the status menu's
 Achievements screen; the latter is drawn with the guest font, so it folds them
 to Latin-1 and anything outside that draws as `?`.
 
+That screen's own labels are keys too: `achievements_menu` (the camp menu
+entry), `achievements_title` (the heading, which defaults to the menu entry),
+`achievements_tab_progression`, `achievements_tab_other`,
+`achievements_tab_custom` and `achievements_reveal`. They go through the same
+encoding as `default.xex` text, so a character the block cannot encode drops
+the label back to the built-in one with a warning.
+
 To do the same from a code mod, publish three mod-registry events from
 `OnCreateDialogs` (see `src/core/settings.h`). `settings.language_option` adds the
 entry (`payload.u64` is the id, `payload.bytes` is `"Label"` or

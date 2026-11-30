@@ -27,16 +27,13 @@ void RegisterIcons();
 std::uint32_t RowTitleOverride(std::uint8_t* base, std::uint32_t blob,
                                std::uint32_t sid);
 
-// True while this screen is up and `blob` is the one its heading comes out of,
-// meaning the caller should resolve the reference string for TitleOverrideFor.
-bool WantsTitleSwap(std::uint32_t blob);
+// True while this screen or the Scrapbook is up and the lookup is the Music
+// gallery's heading, which the caller then resolves for TitleOverrideFor.
+bool WantsTitleSwap(std::uint32_t blob, std::uint32_t sid);
 
-// The heading is inherited from the Music gallery and its string id was never
-// found, so it is recognised by content instead: `music_text` is what the same
-// blob returns for the Music label, and any lookup that resolves to it becomes
-// Achievements. Returns a guest string address, or 0 to leave `result` alone.
-std::uint32_t TitleOverrideFor(std::uint8_t* base, std::uint32_t result,
-                               std::uint32_t music_text);
+// The resolved heading with its word replaced and its markup kept. Returns a
+// guest string address, or 0 to leave `result` alone.
+std::uint32_t TitleOverrideFor(std::uint8_t* base, std::uint32_t result);
 
 // Called from the sub_821F2F38 hook in eternalsonata_options.cpp, which owns
 // that hook. While the Achievements screen is up, hands the interpreter an

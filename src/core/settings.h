@@ -302,7 +302,9 @@ const char* ActiveVoiceSuffix();
 // `text_label` and `overworld_model_label` for the rows this project adds to the game's own
 // Options screen, and `achv_name_<id>`, `achv_desc_<id>`,
 // `achv_desc_locked_<id>` for the F7 achievements overlay and its unlock toast.
-// `<id>` is AchievementInfo::id, never the row's position.
+// `<id>` is AchievementInfo::id, never the row's position. The status menu's
+// Achievements screen reads `achievements_menu`, `achievements_title`,
+// `achievements_tab_{progression,other,custom}` and `achievements_reveal`.
 void RegisterLanguageListeners(rex::system::ModRegistry* registry);
 
 // Records one translated string directly, for the declarative

@@ -57,6 +57,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -70,6 +71,7 @@
 #include "ps3_appkeep.h"
 #include "scrapbook_menu.h"
 #include "score_piece_marks.h"
+#include "settings.h"
 
 // sub_82179160(manager, handle, argb, 0, 0, -1): a screen object's colour.
 REX_EXTERN(__imp__sub_82179160);
@@ -423,7 +425,11 @@ std::uint32_t WriteLabel(std::uint8_t* base, std::uint32_t* address,
   return *address;
 }
 
-const char* AchievementsLabel(const std::uint8_t* base) {
+std::string AchievementsLabel(const std::uint8_t* base) {
+  std::string text = ModText(base, "achievements_menu");
+  if (!text.empty()) {
+    return text;
+  }
   const std::uint32_t language = ReadU32(base, kLanguageIndexAddress);
   if (language == 0u) {
     // The Xbox's own Japanese word for achievements.
@@ -432,7 +438,7 @@ const char* AchievementsLabel(const std::uint8_t* base) {
       eternalsonata::assets::EncodeShiftJis("実績", out);
       return out;
     }();
-    return japanese.c_str();
+    return japanese;
   }
   return kAchievementsLabel[language < 7u ? language : 1u];
 }
@@ -463,7 +469,33 @@ bool GroupHasScrapbook(std::uint8_t* base, std::uint32_t id) {
 
 }  // namespace
 
-const char* AchievementsWord(const std::uint8_t* base) {
+std::string ModText(const std::uint8_t* base, const char* key) {
+  const std::uint32_t language = ReadU32(base, kLanguageIndexAddress);
+  static constexpr const char* kFourcc[7] = {"JPN ", "USA ", "GBR ", "FRA ",
+                                             "ITA ", "DEU ", "ESP "};
+  const char* fourcc = kFourcc[language < 7u ? language : 1u];
+  // Cached per key and block, so a string that does not encode warns once
+  // rather than on every lookup.
+  static std::mutex mutex;
+  static std::map<std::string, std::string> cache;
+  std::lock_guard<std::mutex> lock(mutex);
+  const std::string cache_key = std::string(fourcc) + key;
+  if (const auto it = cache.find(cache_key); it != cache.end()) {
+    return it->second;
+  }
+  std::string& out = cache[cache_key];
+  const char* utf8 = eternalsonata::FindNativeString(
+      eternalsonata::BootUserLanguageId(), key);
+  std::string error;
+  if (utf8 && !eternalsonata::assets::TranscodeToGameEncoding(utf8, fourcc, out,
+                                                              &error)) {
+    REXLOG_WARN("[option_strip] dropping the '{}' translation: {}", key, error);
+    out.clear();
+  }
+  return out;
+}
+
+std::string AchievementsWord(const std::uint8_t* base) {
   return AchievementsLabel(base);
 }
 

@@ -124,6 +124,7 @@ constexpr std::uint32_t kMenuBlobAddr = 0x82031A00u;
 
 // Its ids for what the gallery calls the tabs and the playback prompts.
 constexpr std::uint32_t kSidPerform = 158u;
+constexpr std::uint32_t kSidHeading = 196u;  // "<g><m2>Music"
 constexpr std::uint32_t kSidStop = 159u;
 constexpr std::uint32_t kSidTabFirst = 160u;  // Event Sequence, Field, Battle
 
@@ -199,6 +200,11 @@ constexpr std::uint32_t kRevealPromptShift = 60u;
 constexpr const char* kRevealLabel[7] = {
     "表示", "Reveal", "Reveal", "R\xE9v\xE9ler", "Rivela", "Zeigen",
     "Revelar"};
+
+// The [language.strings] keys a translation mod overrides them with.
+constexpr const char* kTabKey[kTabCount] = {"achievements_tab_progression",
+                                            "achievements_tab_other",
+                                            "achievements_tab_custom"};
 
 constexpr const char* kTabLabel[kTabCount][7] = {
     {"ストーリー", "Progression", "Progression", "Progression", "Progressione",
@@ -459,9 +465,11 @@ std::string ReadGuestString(const std::uint8_t* base, std::uint32_t address) {
   return out;
 }
 
-// The name the strip's entry already carries, in the language it is drawn in.
+// The screen's heading: its own translation if a mod gave one, else the name
+// the strip's entry carries.
 std::string AchievementsWord(const std::uint8_t* base) {
-  return option_strip::AchievementsWord(base);
+  std::string text = option_strip::ModText(base, "achievements_title");
+  return text.empty() ? option_strip::AchievementsWord(base) : text;
 }
 
 void WriteGuestString(std::uint8_t* base, std::uint32_t address,
@@ -480,7 +488,9 @@ std::string TabLabel(const std::uint8_t* base, std::uint32_t sid) {
       (tab == 2u && !CustomTabVisible())) {
     return std::string();
   }
-  return LocalText(kTabLabel[tab], ReadU32(base, kLanguageIndexAddr));
+  std::string text = option_strip::ModText(base, kTabKey[tab]);
+  return text.empty() ? LocalText(kTabLabel[tab], ReadU32(base, kLanguageIndexAddr))
+                      : text;
 }
 
 }  // namespace
@@ -841,8 +851,11 @@ std::uint32_t RowTitleOverride(std::uint8_t* base, std::uint32_t blob,
         return 0;
       }
     }
-    WriteGuestString(base, g_prompt_string,
-                     LocalText(kRevealLabel, ReadU32(base, kLanguageIndexAddr)).c_str());
+    std::string text = option_strip::ModText(base, "achievements_reveal");
+    if (text.empty()) {
+      text = LocalText(kRevealLabel, ReadU32(base, kLanguageIndexAddr));
+    }
+    WriteGuestString(base, g_prompt_string, text);
     return g_prompt_string;
   }
   if (!t_building_row) {
@@ -875,20 +888,16 @@ std::uint32_t RowTitleOverride(std::uint8_t* base, std::uint32_t blob,
   return g_title_string;
 }
 
-bool WantsTitleSwap(std::uint32_t blob) {
-  return (g_active || scrapbook_menu::Active()) && blob == kMenuBlobAddr;
+bool WantsTitleSwap(std::uint32_t blob, std::uint32_t sid) {
+  return (g_active || scrapbook_menu::Active()) && blob == kMenuBlobAddr &&
+         sid == kSidHeading;
 }
 
-std::uint32_t TitleOverrideFor(std::uint8_t* base, std::uint32_t result,
-                               std::uint32_t music_text) {
-  if (!(g_active || scrapbook_menu::Active()) || !result || !music_text) {
+std::uint32_t TitleOverrideFor(std::uint8_t* base, std::uint32_t result) {
+  if (!(g_active || scrapbook_menu::Active()) || !result) {
     return 0;
   }
   const std::string text = ReadGuestString(base, result);
-  const std::string music = ReadGuestString(base, music_text);
-  if (music.empty()) {
-    return 0;
-  }
   // The heading carries the blob's own markup, "<g><m2>" and the like, ahead of
   // the word itself. Keep whatever it opened with and replace only the word.
   std::size_t at = 0;
@@ -898,9 +907,6 @@ std::uint32_t TitleOverrideFor(std::uint8_t* base, std::uint32_t result,
       break;
     }
     at = close + 1;
-  }
-  if (text.compare(at, std::string::npos, music) != 0) {
-    return 0;
   }
   if (!g_screen_title_string) {
     auto* mem = rex::system::kernel_memory();

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace option_strip {
 
@@ -23,6 +24,10 @@ std::uint32_t ScrapbookLabelOverride(std::uint8_t* base, std::uint32_t sid);
 
 // The entry's own name, in the language the menu is drawn in, so the screen it
 // opens can head itself with the same word.
-const char* AchievementsWord(const std::uint8_t* base);
+std::string AchievementsWord(const std::uint8_t* base);
+
+// A mod's [language.strings] translation of `key` for the boot language,
+// encoded for the text block the menu is drawn from; empty when there is none.
+std::string ModText(const std::uint8_t* base, const char* key);
 
 }  // namespace option_strip
