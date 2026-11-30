@@ -42,6 +42,7 @@
 #include "eternalsonata_achievement_api.h"
 #include "eternalsonata_battle_api.h"
 #include "eternalsonata_cutscene_api.h"
+#include "eternalsonata_equipment_api.h"
 #include "eternalsonata_flag_api.h"
 #include "eternalsonata_item_api.h"
 #include "eternalsonata_music_api.h"
@@ -94,6 +95,10 @@ ES_API(EternalSonataGetFieldFacing);
 ES_API(EternalSonataGetFlag);
 ES_API(EternalSonataCopyFlags);
 ES_API(EternalSonataAreFlagsAvailable);
+ES_API(EternalSonataIsItemSystemAvailable);
+ES_API(EternalSonataGetOwnedItems);
+ES_API(EternalSonataIsEquipmentSystemAvailable);
+ES_API(EternalSonataGetEquippedItem);
 
 ES_API(EternalSonataGetFieldEnemies);
 ES_API(EternalSonataGetFieldNpcs);
@@ -109,6 +114,7 @@ constexpr const char* kCharIds[] = {"allegretto", "polka",   "beat",     "freder
                                     "salsa",      "jazz",    "falsetto", "claves",   "march",
                                     "crescendo",  "serenade"};
 constexpr int kNativeCharCount = 10;
+constexpr int kCharMax = 12;
 // Crescendo and Serenade exist only on PS3 data; the 360 never reports them.
 int CharCount() { return IsPs3Target() ? 12 : kNativeCharCount; }
 constexpr const char* kChapterTitles[] = {"Raindrops", "Revolution", "Fantaisie-Impromptu",
@@ -586,6 +592,48 @@ void UpdateFlags() {
   rcomp_set_flags(kFirstByte * 8, bits, kBytes);
 }
 
+// What the loaded save holds: loose stacks plus what each character wears
+// (worn gear leaves the inventory). Score pieces are not equipment and the
+// 1..10 ids are real weapons, so no IsRealItem filter. A save load swaps both
+// tables silently, hence every poll; the client dedups and never blocks.
+// Nothing is sent before a save is loaded, so a title screen cannot blank the
+// server's copy. g->mu held.
+void UpdateInventory() {
+  constexpr int kMaxItems = 512;
+  constexpr int kSlots = 4;
+  if (EternalSonataAreFlagsAvailable() != 1 || EternalSonataIsItemSystemAvailable() != 1 ||
+      EternalSonataIsEquipmentSystemAvailable() != 1)
+    return;
+  static EternalSonataItem owned[kMaxItems];
+  const int n = EternalSonataGetOwnedItems(owned, kMaxItems);
+  if (n < 0) return;
+  std::map<int, int64_t> loose;
+  for (int i = 0; i < std::min(n, kMaxItems); ++i)
+    if (owned[i].count > 0 && !owned[i].is_score_piece) loose[owned[i].id] += owned[i].count;
+  std::vector<std::string> names;
+  names.reserve(loose.size());
+  std::vector<rcomp_item> items;
+  items.reserve(loose.size());
+  for (const auto& [id, count] : loose) names.push_back(std::to_string(id));
+  size_t k = 0;
+  for (const auto& [id, count] : loose) items.push_back({names[k++].c_str(), count});
+
+  std::string slot_ids[kCharMax][kSlots];
+  const char* slot_ptrs[kCharMax][kSlots];
+  rcomp_holder holders[kCharMax];
+  const int chars = CharCount();
+  for (int c = 1; c <= chars; ++c) {
+    for (int s = 0; s < kSlots; ++s) {
+      const int id = EternalSonataGetEquippedItem(c, s);
+      if (id < 0) return;
+      slot_ids[c - 1][s] = std::to_string(id);
+      slot_ptrs[c - 1][s] = slot_ids[c - 1][s].c_str();
+    }
+    holders[c - 1] = {kCharIds[c - 1], slot_ptrs[c - 1], kSlots};
+  }
+  rcomp_set_inventory(items.data(), static_cast<int>(items.size()), holders, chars);
+}
+
 // Returns whether the player is on the field. g->mu held.
 bool UpdatePlayerLocation() {
   constexpr float kMoveThreshold = 0.05f;
@@ -920,6 +968,7 @@ void Poll() {
   UpdatePlaying(play_time);
   UpdateLocation();
   UpdateFlags();
+  UpdateInventory();
   Save(false);
 }
 

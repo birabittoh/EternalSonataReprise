@@ -81,6 +81,13 @@ the game logs a warning (`server ignored unknown ids`).
   rewards you collected, plus flags 2049 to 2080, one per score piece the
   loaded save holds, so the session list can tell which pieces you can play.
   It follows whichever save is loaded.
+* The items the loaded save holds: every loose stack of the inventory with its
+  count (score pieces excluded) and the four equipment slots of each character
+  (ten, or twelve on PS3 data), by item id. The app lists every weapon, armor
+  piece and accessory with a tick once you held it, and the server remembers
+  the items you ever held even after you sell them or load an older save. It is
+  read on the game thread from the item and equipment APIs every second,
+  nothing waits on the network, and nothing is sent before a save is loaded.
 * Native achievement unlock state (ids 1 to 22). Achievements added by mods are
   not sent.
 * Screenshots: the game image only, never the pairing dialog or other overlays,
