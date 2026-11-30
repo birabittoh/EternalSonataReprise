@@ -34,6 +34,7 @@ extern "C" int EternalSonataGetEffectiveRightTriggerBehavior(void);
 #include <map>
 #include <optional>
 #include <span>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -703,6 +704,16 @@ class UiScaleApplier : public rex::ui::ImGuiDialog {
   float applied_ = 1.0f;
 };
 
+rex::system::AutoUpdater& SharedUpdater() {
+  static rex::system::AutoUpdater updater;
+  return updater;
+}
+
+void EnsureUpdateCheck() {
+  static std::once_flag once;
+  std::call_once(once, [] { SharedUpdater().CheckAsync(); });
+}
+
 class CuratedSettingsDialog : public rex::ui::ImGuiDialog {
  public:
   CuratedSettingsDialog(rex::ui::ImGuiDrawer* drawer, rex::ui::Window* window,
@@ -924,10 +935,7 @@ class CuratedSettingsDialog : public rex::ui::ImGuiDialog {
       return;
     }
 
-    if (!update_check_requested_) {
-      update_check_requested_ = true;
-      auto_updater_.CheckAsync();
-    }
+    EnsureUpdateCheck();
 
     // A previous session already downloaded and staged an update (whether or
     // not this one ever calls CheckAsync/InstallAsync again); offer the
@@ -1879,8 +1887,7 @@ class CuratedSettingsDialog : public rex::ui::ImGuiDialog {
   int volume_drag_[3] = {-1, -1, -1};
   std::unique_ptr<rex::ui::SettingsDialog> dev_settings_overlay_;
 
-  rex::system::AutoUpdater auto_updater_;
-  bool update_check_requested_ = false;
+  rex::system::AutoUpdater& auto_updater_ = SharedUpdater();
 };
 
 }  // namespace
@@ -2197,6 +2204,62 @@ bool QuitNow() {
   rex::ui::Window* window = g_window;
   window->app_context().CallInUIThread([window] { window->RequestClose(); });
   return true;
+}
+
+UpdateStatus GetUpdateStatus() {
+  using rex::system::AutoUpdater;
+  UpdateStatus out;
+  if (!AutoUpdater::SupportsSelfUpdate()) {
+    return out;
+  }
+  EnsureUpdateCheck();
+  if (AutoUpdater::HasPendingSelfUpdate(AutoUpdater::InstallRoot())) {
+    out.state = UpdateState::kReady;
+    return out;
+  }
+  auto& updater = SharedUpdater();
+  const auto install = updater.InstallSnapshot();
+  if (install.in_progress) {
+    out.state = UpdateState::kDownloading;
+    if (install.total_bytes > 0) {
+      out.percent = static_cast<int>(100.0 * static_cast<double>(install.downloaded_bytes) /
+                                     static_cast<double>(install.total_bytes));
+    }
+    return out;
+  }
+  if (updater.state() == rex::system::UpdateCheckState::kUpdateAvailable) {
+    if (auto info = updater.Available()) {
+      out.state = UpdateState::kAvailable;
+      out.version = info->version;
+    }
+  }
+  return out;
+}
+
+void StartUpdateDownload() {
+  auto& updater = SharedUpdater();
+  if (updater.state() != rex::system::UpdateCheckState::kUpdateAvailable) {
+    return;
+  }
+  if (auto info = updater.Available()) {
+    updater.InstallAsync(*info, rex::system::AutoUpdater::InstallRoot());
+  }
+}
+
+bool ApplyUpdateAndRestart() {
+  using rex::system::AutoUpdater;
+#if REX_PLATFORM_ANDROID
+  return AutoUpdater::ApplyAndRestart(AutoUpdater::InstallRoot(), {});
+#else
+  if (!g_window ||
+      !AutoUpdater::ApplyAndRestart(AutoUpdater::InstallRoot(),
+                                    rex::filesystem::GetExecutablePath())) {
+    return false;
+  }
+  rex::ui::Window* window = g_window;
+  window->app_context().CallInUIThread([window] { window->RequestClose(); });
+  return true;
+#endif
 }
 
 bool CallInWindowThread(std::function<void()> work) {

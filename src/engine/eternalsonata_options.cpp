@@ -392,13 +392,21 @@ enum PageId {
   kPageOptions = 0,
   kPageButtons = 1,
   kPageGraphics = 2,
-  kPageBalance = 3,
-  kPagePlatform = 4,
-  kPageMods = 5
+  kPageDisplay = 3,
+  kPageBalance = 4,
+  kPageBattle = 5,
+  kPagePlatform = 6,
+  kPageSystem = 7,
+  kPageMods = 8
 };
 constexpr int kFixedPages = kPageGraphics;  // pages with lists of their own
 static_assert(int{kPageMods} == int{ETERNALSONATA_PAGE_MODS}, "page ids are the ABI's");
 static_assert(int{kPageGraphics} == int{ETERNALSONATA_PAGE_GRAPHICS}, "page ids are the ABI's");
+static_assert(int{kPageDisplay} == int{ETERNALSONATA_PAGE_DISPLAY}, "page ids are the ABI's");
+static_assert(int{kPageBalance} == int{ETERNALSONATA_PAGE_BALANCE}, "page ids are the ABI's");
+static_assert(int{kPageBattle} == int{ETERNALSONATA_PAGE_BATTLE}, "page ids are the ABI's");
+static_assert(int{kPagePlatform} == int{ETERNALSONATA_PAGE_PLATFORM}, "page ids are the ABI's");
+static_assert(int{kPageSystem} == int{ETERNALSONATA_PAGE_SYSTEM}, "page ids are the ABI's");
 
 // A page drawn over page 2's screen with its button rows hidden.
 bool IsExtraPage(int page) { return page >= kPageGraphics; }
@@ -562,6 +570,16 @@ constexpr LocalizedLabel kLabelFxaa = {"fxaa"};
 constexpr LocalizedLabel kLabelFullscreen = {"fullscreen"};
 constexpr LocalizedLabel kLabelGeneratedMips = {"generated_mips"};
 constexpr LocalizedLabel kLabelVsync = {"vsync"};
+constexpr LocalizedLabel kLabelRenderFilter = {"render_filter"};
+constexpr LocalizedLabel kLabelDiscord = {"discord"};
+constexpr LocalizedLabel kLabelStartScreenAtLaunch = {"start_screen_launch"};
+constexpr LocalizedLabel kLabelRangedBuffer = {"ranged_buffer"};
+constexpr LocalizedLabel kLabelStartPositions = {"start_positions"};
+constexpr LocalizedLabel kLabelUpdate = {"update"};
+constexpr LocalizedLabel kLabelUpdateDownload = {"update_download"};
+constexpr LocalizedLabel kLabelUpdateDownloading = {"update_downloading"};
+constexpr LocalizedLabel kLabelUpdateRestart = {"update_restart"};
+constexpr LocalizedLabel kLabelUpdatePrompt = {"update_prompt"};
 constexpr LocalizedLabel kLabelButtonGlyphs = {"button_glyphs"};
 // Which release's formula prices a photo.
 constexpr LocalizedLabel kLabelPhotoPricing = {"photo_pricing"};
@@ -743,6 +761,9 @@ struct OptionRow {
   // A runs this instead of cycling values. Without values the row also has no
   // bar; with values left/right still pick one and A acts on it.
   std::function<void(u8*)> action;
+  // The row is left out of its page while this says false; unset means always
+  // shown. Asked at every screen build.
+  std::function<bool()> visible;
   // The cvar this row writes, when that cvar only takes effect on the next
   // launch (rex::cvar::Lifecycle::kRequiresRestart). Non-null means the row
   // draws the restart marker once the cvar has actually been changed this
@@ -987,6 +1008,37 @@ void MakeChoiceSliderRow(OptionRow& row, const LocalizedLabel& label, const char
 // Asks the Quit Game question on the next menu tick; see QuitConfirmTick.
 void RequestQuitConfirm();
 void RequestVersionConfirm();
+void RequestUpdateConfirm();
+
+// The update row only exists while there is something to do about an update.
+// Refreshed once per screen build, on the guest thread: reading the status
+// starts the update check, which has to wait until the game is up.
+bool g_update_visible = false;
+size_t g_update_row = 0;
+eternalsonata::UpdateState g_update_state = eternalsonata::UpdateState::kNone;
+
+void RefreshUpdateRow(OptionRow& row) {
+  const eternalsonata::UpdateStatus status = eternalsonata::GetUpdateStatus();
+  g_update_state = status.state;
+  g_update_visible = status.state != eternalsonata::UpdateState::kNone;
+  if (!g_update_visible) {
+    return;
+  }
+  const LocalizedLabel& verb = status.state == eternalsonata::UpdateState::kAvailable
+                                   ? kLabelUpdateDownload
+                                   : status.state == eternalsonata::UpdateState::kDownloading
+                                         ? kLabelUpdateDownloading
+                                         : kLabelUpdateRestart;
+  for (int i = 0; i < kGuestListCount; ++i) {
+    std::string text = LabelText(verb, HasText(verb, i) ? i : 0);
+    if (status.state == eternalsonata::UpdateState::kAvailable) {
+      text += " v" + status.version;
+    } else if (status.state == eternalsonata::UpdateState::kDownloading && status.percent >= 0) {
+      text += " " + std::to_string(status.percent) + "%";
+    }
+    row.values[0].literal[i] = std::move(text);
+  }
+}
 // 0 Quit Game, 1 Change Version: the Exit row's current value.
 int g_exit_choice = 0;
 // The question's text while the borrowed dialog is being built, else 0.
@@ -1056,6 +1108,23 @@ RowStore& Rows() {
     text.get_index = &TextGetIndex;
     text.set_index = &TextSetIndex;
     translate("text_label");
+    MakeBoolCvarRow(add(kPageSystem), kLabelStartScreenAtLaunch, "show_start_screen");
+    MakeBoolCvarRow(add(kPageSystem), kLabelDiscord, "discord_activity");
+    // Comes and goes with the update state; Exit stays below it.
+    OptionRow& update = add(kPageSystem);
+    MakeLiteralRow(update, kLabelUpdate, nullptr, 0);
+    update.values.emplace_back().literal[0] = "-";
+    update.action = [](u8*) {
+      if (g_update_state == eternalsonata::UpdateState::kAvailable) {
+        eternalsonata::StartUpdateDownload();
+      } else if (g_update_state == eternalsonata::UpdateState::kReady) {
+        RequestUpdateConfirm();
+      }
+    };
+    update.get_index = [] { return 0; };
+    update.set_index = [](u8*, int) {};
+    update.visible = [] { return g_update_visible; };
+    g_update_row = initial.size() - 1;
 
     // Page 2, below the three button rows.
     MakeBoolCvarRow(add(kPageButtons), kLabelAimInvertX, "aim_invert_x");
@@ -1098,52 +1167,32 @@ RowStore& Rows() {
     MakeChoiceSliderRow(add(kPageGraphics), kLabelMsaa, "render_msaa", {"1", "2", "4", "8"},
                         {"", "2x", "4x", "8x"});
     MakeBoolCvarRow(add(kPageGraphics), kLabelFxaa, "render_fxaa");
-    MakeBoolCvarRow(add(kPageGraphics), kLabelFullscreen, "fullscreen");
+    MakeBoolCvarRow(add(kPageGraphics), kLabelGeneratedMips, "render_generated_mips");
+
+    // Page 4, display: how the picture reaches the screen.
+    MakeBoolCvarRow(add(kPageDisplay), kLabelFullscreen, "fullscreen");
+    MakeBoolCvarRow(add(kPageDisplay), kLabelVsync, "vsync");
+    MakeBoolCvarRow(add(kPageDisplay), kLabelRenderFilter, "render_pixelated_scaling");
     // Labels come from settings.cpp's preset list, so the row and the overlay's
     // slider offer the same states in the same order.
     std::vector<const char*> fps_values;
     for (int i = 0; i < eternalsonata::FrameRateOptionCount(); ++i) {
       fps_values.push_back(eternalsonata::FrameRateOptionLabel(i));
     }
-    OptionRow& fps = add(kPageGraphics);
+    OptionRow& fps = add(kPageDisplay);
     MakeLiteralRow(fps, kLabelFrameRate, fps_values.data(), static_cast<int>(fps_values.size()));
     fps.get_index = &FrameRateGetIndex;
     fps.set_index = &FrameRateSetIndex;
     translate("framerate_label");
-    MakeBoolCvarRow(add(kPageGraphics), kLabelGeneratedMips, "render_generated_mips");
-    MakeBoolCvarRow(add(kPageGraphics), kLabelVsync, "vsync");
 
-    // Page 5, platform: the battle gauge timers, then which release's
-    // behaviour each system follows.
-    MakeMultiplierRow(add(kPagePlatform), kLabelTacticalTime, "party_tactical_time_multiplier",
+    // Page 6, battle timing: the gauge timers.
+    MakeMultiplierRow(add(kPageBattle), kLabelTacticalTime, "party_tactical_time_multiplier",
                       true);
-    MakeMultiplierRow(add(kPagePlatform), kLabelActionTime, "party_action_time_multiplier", true);
-    MakeMultiplierRow(add(kPagePlatform), kLabelEnemyActionTime, "enemy_action_time_multiplier");
-    // Auto, Xbox 360 and PS3 over a string cvar whose ids are `ids`.
-    auto platform_row = [&](const LocalizedLabel& label, const char* cvar,
-                            std::vector<const char*> ids) {
-      OptionRow& row = add(kPagePlatform);
-      MakeLiteralRow(row, label, nullptr, 0);
-      row.values.push_back(LabelValue(kLabelValueAuto));
-      for (const char* name : {"Xbox 360", "PS3"}) {
-        OptionValue value;
-        value.literal[0] = name;
-        row.values.push_back(std::move(value));
-      }
-      BindChoiceCvar(row, cvar, std::move(ids));
-    };
-    platform_row(kLabelButtonGlyphs, "override_button_glyphs", {"disabled", "xbox", "ps3"});
-    platform_row(kLabelPhotoPricing, "photo_price_algorithm", {"auto", "360", "ps3"});
-    platform_row(kLabelProgressionCurves, "progression_curves", {"auto", "360", "ps3"});
-    OptionRow& trigger = add(kPagePlatform);
-    MakeLiteralRow(trigger, kLabelRightTrigger, nullptr, 0);
-    trigger.values.push_back(LabelValue(kLabelValueAuto));
-    trigger.values.push_back(LabelValue(kLabelRtCamera));
-    trigger.values.push_back(LabelValue(kLabelRtSpecial));
-    BindChoiceCvar(trigger, "right_trigger_behavior", {"auto", "camera", "special"});
+    MakeMultiplierRow(add(kPageBattle), kLabelActionTime, "party_action_time_multiplier", true);
+    MakeMultiplierRow(add(kPageBattle), kLabelEnemyActionTime, "enemy_action_time_multiplier");
     // Seconds, from Auto and Off up.
     constexpr const char* kOverview = "battle_intro_overview_time";
-    OptionRow& overview = add(kPagePlatform);
+    OptionRow& overview = add(kPageBattle);
     MakeSliderRow(overview, kLabelBattleOverview, eternalsonata::MultiplierOptionCount(kOverview),
                   [](int idx) {
                     const double seconds = eternalsonata::MultiplierOptionValue(kOverview, idx);
@@ -1162,7 +1211,33 @@ RowStore& Rows() {
     overview.get_index = [] { return eternalsonata::MultiplierOptionIndex(kOverview); };
     overview.set_index = [](u8*, int idx) { eternalsonata::SetMultiplierOption(kOverview, idx); };
 
-    // Page 4, balance.
+    // Page 7, platform: which release's behaviour each system follows.
+    // Auto, Xbox 360 and PS3 over a string cvar whose ids are `ids`.
+    auto platform_row = [&](const LocalizedLabel& label, const char* cvar,
+                            std::vector<const char*> ids) {
+      OptionRow& row = add(kPagePlatform);
+      MakeLiteralRow(row, label, nullptr, 0);
+      row.values.push_back(LabelValue(kLabelValueAuto));
+      for (const char* name : {"Xbox 360", "PS3"}) {
+        OptionValue value;
+        value.literal[0] = name;
+        row.values.push_back(std::move(value));
+      }
+      BindChoiceCvar(row, cvar, std::move(ids));
+    };
+    platform_row(kLabelButtonGlyphs, "override_button_glyphs", {"disabled", "xbox", "ps3"});
+    platform_row(kLabelPhotoPricing, "photo_price_algorithm", {"auto", "360", "ps3"});
+    platform_row(kLabelProgressionCurves, "progression_curves", {"auto", "360", "ps3"});
+    platform_row(kLabelRangedBuffer, "ranged_special_buffer", {"auto", "360", "ps3"});
+    platform_row(kLabelStartPositions, "battle_start_positions", {"auto", "360", "ps3"});
+    OptionRow& trigger = add(kPagePlatform);
+    MakeLiteralRow(trigger, kLabelRightTrigger, nullptr, 0);
+    trigger.values.push_back(LabelValue(kLabelValueAuto));
+    trigger.values.push_back(LabelValue(kLabelRtCamera));
+    trigger.values.push_back(LabelValue(kLabelRtSpecial));
+    BindChoiceCvar(trigger, "right_trigger_behavior", {"auto", "camera", "special"});
+
+    // Page 5, balance.
     MakeMultiplierRow(add(kPageBalance), kLabelExp, "enemy_exp_multiplier");
     MakeMultiplierRow(add(kPageBalance), kLabelBenchExp, "benched_exp_multiplier");
     MakeMultiplierRow(add(kPageBalance), kLabelDownedExp, "incapacitated_exp_multiplier");
@@ -1177,7 +1252,7 @@ RowStore& Rows() {
     party_level.values.push_back(LabelValue(kLabelPartyLevelAlways));
     BindChoiceCvar(party_level, "party_level_select", {"encore", "always"});
     // Left/right picks what A does.
-    OptionRow& exit = add(kPagePlatform);
+    OptionRow& exit = add(kPageSystem);
     MakeLiteralRow(exit, kLabelExit, nullptr, 0);
     for (const LocalizedLabel* choice : {&kLabelQuitGame, &kLabelChangeVersion}) {
       exit.values.push_back(LabelValue(*choice));
@@ -2528,7 +2603,7 @@ std::vector<u32> RowsOnPage(int page) {
   std::vector<u32> out;
   const RowStore& rows = Rows();
   for (u32 r = 0; r < rows.size(); ++r) {
-    if (rows[r].page == page) {
+    if (rows[r].page == page && (!rows[r].visible || rows[r].visible())) {
       out.push_back(r);
     }
   }
@@ -2815,6 +2890,9 @@ void EnsurePageRows(u8* base, int page, int lang_idx) {
 
   const PageLayout& pl = Layout(page);
   const RowStore& all = Rows();
+  if (page == kPageSystem) {
+    RefreshUpdateRow(Rows()[g_update_row]);
+  }
   st.rows = RowsOnPage(page);
   const u32 row_count = static_cast<u32>(st.rows.size());
 
@@ -3828,7 +3906,7 @@ constexpr int kQuitNodeGrace = 60;
 enum class QuitConfirm { kIdle, kRequested, kOpen };
 QuitConfirm g_quit_confirm = QuitConfirm::kIdle;
 // The same dialog also asks the DLC question; the root is whichever menu opened it.
-enum class ConfirmKind { kQuit, kDlc, kVersion };
+enum class ConfirmKind { kQuit, kDlc, kVersion, kUpdate };
 ConfirmKind g_confirm_kind = ConfirmKind::kQuit;
 ConfirmKind g_requested_kind = ConfirmKind::kQuit;
 u32 g_confirm_root = kUiRootMenu;
@@ -3847,6 +3925,7 @@ void RequestConfirm(ConfirmKind kind) {
 
 void RequestQuitConfirm() { RequestConfirm(ConfirmKind::kQuit); }
 void RequestVersionConfirm() { RequestConfirm(ConfirmKind::kVersion); }
+void RequestUpdateConfirm() { RequestConfirm(ConfirmKind::kUpdate); }
 
 // Our question followed by the stock string's own Yes/No tail, so the choices
 // stay in the game's words in every language.
@@ -3872,6 +3951,7 @@ u32 WriteQuitPrompt(u8* base, u32 stock) {
   const int lang = DrawLanguage();
   const LocalizedLabel& label = g_confirm_kind == ConfirmKind::kDlc       ? kLabelDlcPrompt
                                 : g_confirm_kind == ConfirmKind::kVersion ? kLabelVersionPrompt
+                                : g_confirm_kind == ConfirmKind::kUpdate  ? kLabelUpdatePrompt
                                                                           : kLabelQuitPrompt;
   std::string text = LabelText(label, HasText(label, lang) ? lang : 0);
   text += tail;
@@ -3997,6 +4077,9 @@ bool ConfirmPoll(PPCContext& ctx, u8* base, u32 menu) {
   if (answer == 1 && g_confirm_kind == ConfirmKind::kVersion) {
     REXLOG_INFO("[options] version change confirmed");
     eternalsonata::RestartIntoStartScreen();
+  } else if (answer == 1 && g_confirm_kind == ConfirmKind::kUpdate) {
+    REXLOG_INFO("[options] update restart confirmed");
+    eternalsonata::ApplyUpdateAndRestart();
   } else if (answer == 1) {
     REXLOG_INFO("[options] quit confirmed");
     eternalsonata::QuitNow();

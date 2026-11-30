@@ -30,24 +30,28 @@ extern "C" {
 
 // Bumped whenever anything below changes meaning. Additive changes bump the
 // version; existing entry points keep their signature.
-#define ETERNALSONATA_OPTIONS_ABI_VERSION 4u
+#define ETERNALSONATA_OPTIONS_ABI_VERSION 5u
 
 // Options is paged with LB/RB. Page 1 is the Options screen proper (volumes,
 // subtitles, languages), page 2 the button-configuration screen with the
-// control rows below it, page 3 graphics, page 4 balance and
-// page 5 platform and Quit Game. All five are full, so mod rows get pages of their own from
-// page 6 on (ETERNALSONATA_PAGE_MODS + n): a row registered by a mod goes to
-// the first of them with room, and a new page opens whenever the last one
-// fills, so there is no limit on how many rows mods add. Move a row with
-// EternalSonataSetOptionRowPage. Version 3 hosts start mods pages at page 5,
-// version 2 hosts at page 3, version 1 hosts put mod rows on page 2.
+// control rows below it, page 3 graphics, page 4 display, page 5 balance,
+// page 6 battle timing, page 7 platform and page 8 system (Discord, updates,
+// Quit Game). Mod rows get pages of their own from page 9 on (ETERNALSONATA_PAGE_MODS + n): a row registered
+// by a mod goes to the first of them with room, and a new page opens whenever
+// the last one fills, so there is no limit on how many rows mods add. Move a
+// row with EternalSonataSetOptionRowPage. Version 4 hosts start mods pages at
+// page 6, version 3 hosts at page 5, version 2 hosts at page 3, version 1 hosts
+// put mod rows on page 2.
 enum {
   ETERNALSONATA_PAGE_GAME = 0,
   ETERNALSONATA_PAGE_CONTROLS = 1,
   ETERNALSONATA_PAGE_GRAPHICS = 2,
-  ETERNALSONATA_PAGE_BALANCE = 3,
-  ETERNALSONATA_PAGE_PLATFORM = 4,
-  ETERNALSONATA_PAGE_MODS = 5
+  ETERNALSONATA_PAGE_DISPLAY = 3,
+  ETERNALSONATA_PAGE_BALANCE = 4,
+  ETERNALSONATA_PAGE_BATTLE = 5,
+  ETERNALSONATA_PAGE_PLATFORM = 6,
+  ETERNALSONATA_PAGE_SYSTEM = 7,
+  ETERNALSONATA_PAGE_MODS = 8
 };
 
 // Language slots. The first six match the Options display lists the game ships

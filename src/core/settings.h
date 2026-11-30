@@ -139,6 +139,21 @@ bool RestartIntoStartScreen();
 // Closes the game, marshalled like RestartNow. False before BindSettingsTargets.
 bool QuitNow();
 
+// The self-update the F4 overlay and the in-game Options row both show. The
+// first call starts the check; kNone covers unsupported, unchecked, up to date
+// and failed.
+enum class UpdateState { kNone, kAvailable, kDownloading, kReady };
+struct UpdateStatus {
+  UpdateState state = UpdateState::kNone;
+  std::string version;  // empty unless kAvailable
+  int percent = -1;     // kDownloading, or -1 when the size is unknown
+};
+UpdateStatus GetUpdateStatus();
+// Starts downloading the available update. No-op in any other state.
+void StartUpdateDownload();
+// Launches the staged update and closes the game. False if it could not start.
+bool ApplyUpdateAndRestart();
+
 // Queues work on the window's UI thread. False before BindSettingsTargets.
 bool CallInWindowThread(std::function<void()> work);
 
