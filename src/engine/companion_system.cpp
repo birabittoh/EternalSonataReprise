@@ -845,7 +845,6 @@ void Poll() {
   if (party_ok) {
     int joined = 0;
     int highest = 0;
-    bool any99 = false;
     for (int c = 1; c <= CharCount(); ++c) {
       const std::string joined_id = std::string("joined_") + kCharIds[c - 1];
       const bool in_party = EternalSonataIsCharacterInParty(c) == 1;
@@ -856,14 +855,11 @@ void Poll() {
       if (in_party && EternalSonataGetCharacterStats(c, &st) >= 0) {
         g->levels[c] = st.level;
         highest = std::max(highest, static_cast<int>(st.level));
-        if (st.level >= ETERNALSONATA_LEVEL_MAX) any99 = true;
       }
     }
     for (const auto& [c, level] : g->levels)
       rcomp_set_stat_i64((std::string("level_") + kCharIds[c - 1]).c_str(), level);
     if (highest > 0) rcomp_set_stat_i64("highest_level", highest);
-    if (any99) Latch("level_99");
-    else if (!g->latched.count("level_99")) rcomp_set_milestone("level_99", 0, 0);
     // One roster goal per release, since the total differs.
     Counter(IsPs3Target() ? "party_roster_ps3" : "party_roster", joined, CharCount());
     const int party_level = EternalSonataGetPartyLevel();
