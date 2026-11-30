@@ -57,7 +57,9 @@
 
 #include "generated/eternalsonata_init.h"
 
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -482,6 +484,27 @@ void WinBattleOnGuestThread(int frames_waited) {
 // has ever been set up. See battle_layout.h "Turn timers".
 uint32_t ActionTimerObject() {
   return ReadGuest<uint32_t>(battle::kManager + battle::kActionTimerObjectPtrOffset);
+}
+
+// See battle_layout.h "Wrap-up screens".
+void FillWrapUp(EternalSonataBattleState* out) {
+  out->levelup_slot = -1;
+  const uint32_t state = ReadGuest<uint32_t>(battle::kManager + battle::kFsmStateOffset);
+  if (state == battle::kFsmStateEndOfBattle) {
+    const uint32_t panel = ReadGuest<uint32_t>(battle::kManager + battle::kResultsPanelPtrOffset);
+    out->results_settled =
+        panel && ReadGuest<uint32_t>(panel + battle::kResultsPanelPhaseOffset) == battle::kResultsPanelSettled;
+  } else if (state == battle::kFsmStateLevelUp) {
+    const uint32_t levelup = ReadGuest<uint32_t>(battle::kManager + battle::kLevelUpPtrOffset);
+    const uint32_t sub = levelup ? ReadGuest<uint32_t>(levelup + battle::kLevelUpSubStateOffset) : 0;
+    const uint32_t page = levelup ? ReadGuest<uint32_t>(levelup) : 0;
+    if (page && sub >= battle::kLevelUpWaitSlot0 && (sub - battle::kLevelUpWaitSlot0) % battle::kLevelUpWaitStride == 0 &&
+        ReadGuest<uint32_t>(page + battle::kLevelUpPagePhaseOffset) == battle::kLevelUpPageSettled &&
+        std::bit_cast<float>(ReadGuest<uint32_t>(page + battle::kLevelUpPageLockOffset)) <= 0.0f) {
+      const uint32_t slot = (sub - battle::kLevelUpWaitSlot0) / battle::kLevelUpWaitStride;
+      if (slot < 3) out->levelup_slot = static_cast<int32_t>(slot);
+    }
+  }
 }
 
 void FillTimers(EternalSonataBattleState* out) {
@@ -1017,6 +1040,20 @@ uint32_t AbilityIdFromRecord(uint32_t record) {
 
 void BindBattleSystem(rex::Runtime* runtime) { g_runtime = runtime; }
 
+// See EternalSonataHoldWrapUpScreens. Steady clock milliseconds.
+std::atomic<int64_t> g_wrap_up_hold_until{0};
+
+int64_t SteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool WrapUpInputHeld(uint32_t fsm_state) {
+  return (fsm_state == battle::kFsmStateEndOfBattle || fsm_state == battle::kFsmStateLevelUp) &&
+         SteadyMs() < g_wrap_up_hold_until.load(std::memory_order_relaxed);
+}
+
 void NotifyBattleAbility(uint32_t ability, uint32_t action) {
   const uint16_t kind = ability > 0 && ability <= 512
                             ? ReadGuest<uint16_t>(kMagicTableAddr + (ability - 1u) *
@@ -1065,6 +1102,18 @@ REX_HOOK_RAW(sub_821B0A58) {
   const int amount = static_cast<int32_t>(ctx.r6.u32);
   __imp__sub_821B0A58(ctx, base);
   eternalsonata::PublishBattleEffect(target_kind, target_slot, amount);
+}
+
+// Whether a button mask is pressed on any pad; the results and level-up screens
+// advance through it. Answers no while a picture of them is being taken.
+REX_EXTERN(__imp__sub_82199408);
+REX_HOOK_RAW(sub_82199408) {
+  if (eternalsonata::WrapUpInputHeld(REX_LOAD_U32(eternalsonata::battle::kManager +
+                                                  eternalsonata::battle::kFsmStateOffset))) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_82199408(ctx, base);
 }
 
 // The battle state machine (battle_layout.h "Battle FSM"), which runs once per
@@ -1313,7 +1362,13 @@ extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataGetBattleState(
   out->actor_slot = actor.slot;
   out->can_win_now = CanWinNow() ? 1 : 0;
   FillTimers(out);
+  FillWrapUp(out);
   return ETERNALSONATA_BATTLE_OK;
+}
+
+extern "C" REX_MOD_PLUGIN_EXPORT void EternalSonataHoldWrapUpScreens(int milliseconds) {
+  eternalsonata::g_wrap_up_hold_until.store(milliseconds > 0 ? eternalsonata::SteadyMs() + milliseconds : 0,
+                                            std::memory_order_relaxed);
 }
 
 extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataGetBattlePartyCount(void) {

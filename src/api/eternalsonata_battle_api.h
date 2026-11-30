@@ -318,7 +318,14 @@ typedef struct EternalSonataBattleState {
   // reaches state 12.
   int32_t turn_end_mode;
   int32_t turn_end_ticks;
-  int32_t reserved[5];  // zero-filled; room for later additions
+  // The wrap-up screens, for taking a picture at the right moment.
+  // results_settled: 1 while state ENDING shows the counted results and waits
+  // for the player. levelup_slot: the battle slot (0..2) whose level-up page is
+  // complete, new magic included, and waiting for the player; -1 otherwise.
+  // That slot's character already has the new level when this is set.
+  int32_t results_settled;
+  int32_t levelup_slot;
+  int32_t reserved[3];  // zero-filled; room for later additions
 } EternalSonataBattleState;
 
 // One unit on either side. Fields the host cannot resolve for that side are
@@ -462,6 +469,12 @@ typedef int (*EternalSonataCanWinBattleNowFn)(void);
 // the battle ends on its own first. Poll EternalSonataIsBattleActive to
 // observe the result.
 typedef int (*EternalSonataWinBattleFn)(void);
+
+// Makes the results and level-up screens (fsm_state ENDING and the one after
+// it) ignore the player's buttons for `milliseconds`, so a picture of what
+// they show can be taken before a fast press moves them on. Timed screen
+// changes still happen. 0 releases the hold; nothing else is affected.
+typedef void (*EternalSonataHoldWrapUpScreensFn)(int milliseconds);
 
 // Cuts the battle's opening flourish short and drops straight into play, by
 // running the same routine the game's own skip button reaches. Valid only

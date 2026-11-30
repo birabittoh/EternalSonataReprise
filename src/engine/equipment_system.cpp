@@ -535,7 +535,8 @@ bool HasLearnedMagicLocked(int character, int magic_id) {
   if (!MagicBelongsTo(character, magic_id) || !MagicIsCastable(magic_id)) {
     return false;
   }
-  const uint32_t level = ReadGuest<uint32_t>(LiveStruct(character) + kStatLevel);
+  // The base struct: a battle's level-up writes it at once, the live copy only on the next recompute.
+  const uint32_t level = ReadGuest<uint32_t>(BaseStruct(character) + kStatLevel);
   return ReadGuest<uint16_t>(MagicRecord(magic_id) + kMagicLevel) <= level;
 }
 

@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -100,6 +101,11 @@ ES_API(EternalSonataIsItemSystemAvailable);
 ES_API(EternalSonataGetOwnedItems);
 ES_API(EternalSonataIsEquipmentSystemAvailable);
 ES_API(EternalSonataGetEquippedItem);
+ES_API(EternalSonataGetMagicInfo);
+ES_API(EternalSonataGetMagicName);
+ES_API(EternalSonataHasLearnedMagic);
+ES_API(EternalSonataGetBattlePartyUnit);
+ES_API(EternalSonataHoldWrapUpScreens);
 
 ES_API(EternalSonataGetFieldEnemies);
 ES_API(EternalSonataGetFieldNpcs);
@@ -141,6 +147,8 @@ constexpr struct {
 constexpr int kFsmDefeat = ETERNALSONATA_BATTLE_FSM_DEFEAT;
 constexpr int kFsmEscaped = ETERNALSONATA_BATTLE_FSM_ESCAPED;
 constexpr int kFsmEnding = ETERNALSONATA_BATTLE_FSM_ENDING;
+// The results and level-up screens, up to the HP write-back.
+constexpr int kFsmWrapUpLast = 22;
 
 // A save restore settles over a moment (achievements included), so anything
 // that turns up inside this window is adopted without a screenshot.
@@ -242,7 +250,13 @@ struct State {
   Clock::time_point shot_since{};
   Clock::time_point shot_latest{};
   Clock::time_point shot_next_try{};
-  Clock::time_point shot_last{};
+  // A won battle's results and level-up screens: goals wait for their screen.
+  bool wrap_up = false;
+  bool results_shot = false;
+  int levelup_slot = -1;
+  // Castable magic per character, read once from the game's table.
+  std::vector<int> magic_of[kCharMax + 1];
+  bool magic_read = false;
 };
 
 State* g = nullptr;
@@ -350,34 +364,37 @@ std::string GoalTitle(const std::string& id) {
   if (id == "encore_1") return "Encore begins";
   if (id == "game_clear") return "The Curtain Falls";
   if (id == "piano_all") return "All piano pieces unlocked";
+  if (id.rfind("magic_", 0) == 0) return EternalSonataGetMagicName(std::atoi(id.c_str() + 6));
   std::string s = id;
   for (char& c : s)
     if (c == '_') c = ' ';
   return s;
 }
 
-// Waits a second after the latest goal, so the screen shows it, and coalesces goals into one shot. The client allows one auto shot
-// per 30 s, so a batch waits for the gap and is dropped once it is stale. g->mu held.
-void FlushGoalShot() {
+// Waits a second after the latest goal, so the screen shows it, and coalesces goals into one shot.
+// During a won battle's wrap-up the batch waits for its screen instead (`now_ok`), however long the
+// player takes. A stale batch is dropped. g->mu held.
+void FlushGoalShot(bool now_ok = false) {
   if (g->shot_pending.empty()) return;
   const auto now = Clock::now();
-  if (g->playing != 1 || InLoadWindow() || now - g->shot_since > std::chrono::seconds(45)) {
+  if (g->playing != 1 || InLoadWindow() || (!g->wrap_up && now - g->shot_since > std::chrono::seconds(45))) {
+    REXLOG_INFO("[companion] dropped {} pending goals (playing {}, loading {})", g->shot_pending.size(), g->playing,
+                InLoadWindow());
     g->shot_pending.clear();
     return;
   }
-  if (now - g->shot_latest < std::chrono::seconds(1) || now < g->shot_next_try) return;
-  if (now - g->shot_last < std::chrono::seconds(30)) {
-    g->shot_next_try = g->shot_last + std::chrono::seconds(30);
-    return;
-  }
+  if (g->wrap_up ? !now_ok : now - g->shot_latest < std::chrono::seconds(1)) return;
+  if (now < g->shot_next_try) return;
   std::string caption = GoalTitle(g->shot_pending[0]);
   const size_t n = g->shot_pending.size();
   if (n == 2) caption += " and " + GoalTitle(g->shot_pending[1]);
   else if (n > 2) caption += ", " + GoalTitle(g->shot_pending[1]) + " and " + std::to_string(n - 2) + " more";
   const std::string trigger = "milestone:" + g->shot_pending[0];
   const int rc = rcomp_request_screenshot(RCOMP_SHOT_AUTO, trigger.c_str(), caption.c_str());
+  REXLOG_INFO("[companion] shot {} \"{}\"{}: {}", trigger, caption, g->wrap_up ? " (battle wrap-up)" : "", rc);
   if (rc == RCOMP_OK) {
-    g->shot_last = now;
+    // The capture lands a few frames later; a fast A press must not move the screen on first.
+    if (g->wrap_up) EternalSonataHoldWrapUpScreens(300);
     g->shot_pending.clear();
   } else if (rc == RCOMP_ERR_RATE || rc == RCOMP_ERR_LIMIT) {
     g->shot_next_try = now + std::chrono::seconds(2);
@@ -398,18 +415,36 @@ bool Latch(const std::string& id, int progress = 0) {
   return added;
 }
 
-// A counter milestone: progress is the highest value ever seen. g->mu held.
+// A counter milestone: progress is the highest value ever seen. Only completing it is shot. g->mu held.
 bool Counter(const std::string& id, int64_t value, int64_t total) {
   int64_t& best = g->maxes[id];
   if (value > best) {
     best = value;
     g->dirty = true;
-    NoteGoal(id);
   }
   const bool done = best >= total || g->latched.count(id);
   if (done) return Latch(id, static_cast<int>(std::min(best, total)));
   rcomp_set_milestone(id.c_str(), 0, static_cast<int>(best));
   return false;
+}
+
+// One goal per castable magic, "magic_<id>", done once its character has learned it. Only
+// characters who have joined count: the others sit at their starting level. g->mu held.
+void LatchMagic(int c) {
+  if (!g->magic_read) {
+    EternalSonataMagic m{};
+    for (int id = ETERNALSONATA_MAGIC_ID_MIN; id <= ETERNALSONATA_MAGIC_ID_MAX; ++id) {
+      if (EternalSonataGetMagicInfo(id, &m) < 0) break;
+      if (m.character >= 1 && m.character <= kCharMax && m.echo_cost > 0 &&
+          (m.kind == ETERNALSONATA_MAGIC_KIND_LIGHT || m.kind == ETERNALSONATA_MAGIC_KIND_DARK))
+        g->magic_of[m.character].push_back(id);
+    }
+    g->magic_read = std::any_of(std::begin(g->magic_of), std::end(g->magic_of), [](const auto& v) { return !v.empty(); });
+  }
+  if (c < 1 || c > CharCount() || !g->latched.count(std::string("joined_") + kCharIds[c - 1])) return;
+  for (int id : g->magic_of[c])
+    if (EternalSonataHasLearnedMagic(c, id) == 1 && Latch("magic_" + std::to_string(id)))
+      REXLOG_INFO("[companion] character {} learned magic {}", c, id);
 }
 
 // Bumps a counted stat. g->mu held.
@@ -912,6 +947,9 @@ void Poll() {
     }
     for (const auto& [c, level] : g->levels)
       rcomp_set_stat_i64((std::string("level_") + kCharIds[c - 1]).c_str(), level);
+    // Mid wrap-up, new magic is latched by the level-up page that shows it.
+    if (!g->wrap_up)
+      for (int c = 1; c <= CharCount(); ++c) LatchMagic(c);
     // One roster goal per release, since the total differs.
     Counter(IsPs3Target() ? "party_roster_ps3" : "party_roster", joined, CharCount());
   }
@@ -1049,6 +1087,31 @@ void BattleEdges() {
   }
   if (active != g->battle_active) g_poll_now = true;
   g->battle_active = active;
+
+  // A won battle's wrap-up: its goals are shot on the settled results, a character's new magic on
+  // their completed level-up page.
+  const bool wrap_up = active && st.fsm_state >= kFsmEnding && st.fsm_state <= kFsmWrapUpLast;
+  if (wrap_up && !g->wrap_up) {
+    g->results_shot = false;
+    g->levelup_slot = -1;
+  }
+  if (!wrap_up && g->wrap_up && !g->shot_pending.empty()) g->shot_since = g->shot_latest = Clock::now();
+  g->wrap_up = wrap_up;
+  if (!wrap_up) return;
+  if (st.results_settled && !g->results_shot) {
+    g->results_shot = true;
+    REXLOG_INFO("[companion] battle results settled, {} goals pending", g->shot_pending.size());
+    FlushGoalShot(true);
+  }
+  if (st.levelup_slot >= 0 && st.levelup_slot != g->levelup_slot) {
+    g->levelup_slot = st.levelup_slot;
+    EternalSonataBattleUnit unit{};
+    const bool ok = EternalSonataGetBattlePartyUnit(st.levelup_slot, &unit) >= 0;
+    if (ok) LatchMagic(unit.character);
+    REXLOG_INFO("[companion] level-up page of slot {} (character {}), {} goals pending", st.levelup_slot,
+                ok ? unit.character : -1, g->shot_pending.size());
+    FlushGoalShot(true);
+  }
 }
 
 void Tick() {

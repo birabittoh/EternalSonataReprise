@@ -29,7 +29,7 @@ link.
 
 The binds are SDK binds (`bind_rcomp_screenshot`, `bind_rcomp_screenshot_pad`,
 `bind_rcomp_dialog`), rebindable in the settings overlay. Manual screenshots are
-limited to one every 5 seconds, automatic ones to one every 30 seconds.
+limited to one every 5 seconds; automatic ones have no limit.
 
 ## Settings
 
@@ -101,9 +101,11 @@ the game logs a warning (`server ignored unknown ids`).
   the frame drew menus or text over a 3D scene, the scene goes up as the JPEG
   and the menus as a separate transparent PNG of at most 200 KiB, so the app
   can show the shot with or without them. They
-  are taken when you press the bind, when a native achievement unlocks, and
-  for three milestones: finishing the game, starting an Encore and collecting all
-  piano pieces. Loading a save never triggers one.
+  are taken when you press the bind, when a native achievement unlocks, and a
+  second after goals are reached (one shot for goals close together). Goals
+  reached as a battle is won wait for the counted results screen, and a new
+  magic for its character's completed level-up page. Loading a save never
+  triggers one.
 * A device name (the host name) and a random install id.
 
 No save files, no account credentials and no other files are sent.
@@ -113,7 +115,7 @@ No save files, no account credentials and no other files are sent.
 The game reports whether it runs on 360 or PS3 data. The app then shows only
 what exists there: on PS3 the party has twelve characters (Crescendo and
 Serenade join the ten of the 360) with their `joined_*` and `level_*` entries
-and a twelve character roster goal (`party_roster_ps3`); on 360 the extra two
+and a twelve character roster goal (`party_roster_ps3`), and their magic; on 360 the extra two
 and that goal are hidden and the roster goal (`party_roster`) counts ten.
 
 ## Mods

@@ -468,6 +468,39 @@ inline constexpr uint32_t kFsmStatePartyLevelUp = 21u;
 inline constexpr uint32_t kFsmStateWriteBack = 22u;
 inline constexpr uint32_t kFsmStateTeardown = 23u;
 
+// --- Wrap-up screens -------------------------------------------------------
+//
+// State 18's results panel is the object at manager+0x8225C (sub_820DAAF0
+// updates it); its phase at +0x2C is
+//   0 victory pose and camera, 1 panel slides in, 2 short hold, 3 EXP and gold
+//   count up, 4 counted totals waiting for A, 5 panel slides out, 6 hand-off
+//   to state 19 (sub_821AC0C0).
+// Phases 1, 2, 3 and 5 also advance on their own (frame countdown at +9452,
+// armed by the byte at +9456); A skips them. Phase 4 has no countdown, so it
+// is always held until A: the settled results screen.
+inline constexpr uint32_t kResultsPanelPtrOffset = 0x8225Cu;
+inline constexpr uint32_t kResultsPanelPhaseOffset = 0x2Cu;
+inline constexpr uint32_t kResultsPanelSettled = 4u;
+//
+// State 19 (sub_82198450) runs on the object at manager+0x82294, sub-state at
+// +4. It visits the battle slots in order: 2, 8 and 11 apply that slot's EXP
+// (sub_821E7D88 writes level and EXP into the save's character stats) and
+// open its page when it gained a level, 7, 10 and 13 wait for the page to
+// close, 14 moves on to state 20. A slot with no member, or one at 0 HP, gets
+// no page.
+inline constexpr uint32_t kLevelUpPtrOffset = 0x82294u;
+inline constexpr uint32_t kLevelUpSubStateOffset = 4u;
+inline constexpr uint32_t kLevelUpWaitSlot0 = 7u;
+inline constexpr uint32_t kLevelUpWaitStride = 3u;
+// The page is the object at +0 of the level-up object, phase at +0x178:
+// 2..6 build the page (stats, then the new magic list), 7 is the full page
+// waiting for A, 8 slides it out, 9 closes it (sub_820DD880). Entering 7
+// starts a 150 frame float countdown at +0x3018 during which A is ignored,
+// the new magic fading in; once it runs out the page is complete.
+inline constexpr uint32_t kLevelUpPagePhaseOffset = 0x178u;
+inline constexpr uint32_t kLevelUpPageLockOffset = 0x3018u;
+inline constexpr uint32_t kLevelUpPageSettled = 7u;
+
 // The outcome code state 14 branches on, and the one value of it that means
 // anything on its own: 3 is "the party escaped". States 7 and 14 are its only
 // readers, and 14 checks it before it checks anything else.
