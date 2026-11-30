@@ -405,10 +405,11 @@ hardcoded name in place before the first start
 
 ### Script symbols
 
-`lib.e` exports nearly the same symbol ids on both releases (block2 table 2):
-the PS3 one adds 147, 159, 170, 173, 174 and lacks 149, 165, 171, and no other
-PS3 script imports the new ones. PS3 mode runs the whole PS3 script set
-together, so PS3 maps never meet the 360 `lib.e`.
+`lib.e` exports (block2 table 2), matched by bytecode: the PS3 inserts two,
+111 (a native 1108 wrapper with constant 36, between the 35 and 37 ones) and
+173 (a native 1136 wrapper). So 360 1..110 keep their ids, 111..171 are one
+higher on the PS3, 172 is 174, and the 20000 block matches. PS3 mode runs the
+whole PS3 script set together, so PS3 maps never meet the 360 `lib.e`.
 
 ### PS3 executable
 

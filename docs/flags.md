@@ -116,8 +116,8 @@ The PS3 flag system is the 360's, extended with new ids, with two symbol shifts:
   save is still a different layout: the party block is 2604 bytes (360: 2324)
   and the two 48 byte stat arrays are twelve wide (576 against 480).
 * **Helpers**: same bytecode, ids one higher: set 119 (`0x123D`), clear 120
-  (`0x1268`), test 121 (`0x1294`). A PS3 export inserted before them (118,
-  `0x1230`) shifts them. So on the PS3, `sym119` sets a flag; on the 360 it
+  (`0x1268`), test 121 (`0x1294`). The PS3 export inserted at 111 shifts
+  them (`ps3-assets.md`, "Script symbols"). So on the PS3, `sym119` sets a flag; on the 360 it
   clears one.
 * **Ids**: the 624 constant ids both releases use are used by the same scripts
   on both, so a flag means the same thing on either. The PS3 adds 54 and drops
