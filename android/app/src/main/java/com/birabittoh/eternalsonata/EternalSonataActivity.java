@@ -150,7 +150,15 @@ public class EternalSonataActivity extends SDLActivity {
 
     /** Stage the picked document as a cache file, then let native consume it. */
     private void importFrom(android.net.Uri uri) {
-        File staged = new File(getCacheDir(), "document_import");
+        // Keep the picked file's name: native readers go by its extension, as
+        // with a desktop path (the mod installer rejects anything but .zip).
+        File dir = new File(getCacheDir(), "document_import");
+        deleteTree(dir);
+        dir.mkdirs();
+        String name = queryDisplayName(uri);
+        if (name != null) name = new File(name).getName();
+        if (name == null || name.isEmpty() || name.equals(".") || name.equals("..")) name = "document";
+        File staged = new File(dir, name);
         try (InputStream in = getContentResolver().openInputStream(uri);
              OutputStream out = new FileOutputStream(staged)) {
             byte[] buf = new byte[1 << 16];
@@ -158,12 +166,12 @@ public class EternalSonataActivity extends SDLActivity {
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
         } catch (Exception e) {
             Log.w(TAG, "Import staging failed: " + e.getMessage());
-            staged.delete();
+            deleteTree(dir);
             nativeDocumentPicked(null);
             return;
         }
         nativeDocumentPicked(staged.getAbsolutePath());
-        staged.delete();
+        deleteTree(dir);
     }
 
     /** Let native write the file, then copy it out to the picked document. */
