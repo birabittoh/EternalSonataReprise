@@ -716,7 +716,7 @@ void UpdatePartySnapshot(bool party_ok) {
     EternalSonataCharacterStats st{};
     if (EternalSonataIsCharacterInParty(c) != 1 || EternalSonataGetCharacterStats(c, &st) < 0) continue;
     o << (first ? "" : ",") << "{\"id\":\"" << kCharIds[c - 1] << "\",\"level\":" << st.level
-      << ",\"hp\":" << st.hp << ",\"hp_max\":" << st.hp_max << '}';
+      << ",\"exp\":" << st.exp << ",\"hp\":" << st.hp << ",\"hp_max\":" << st.hp_max << '}';
     first = false;
   }
   o << "]}";

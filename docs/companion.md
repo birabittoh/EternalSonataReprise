@@ -140,5 +140,5 @@ blends are approximate. A frame with no marker (a full screen menu) or no UI
 draw after it uploads only the presented image, with no layer.
 
 Screenshot variants: only `full` (the guest image without host overlays) is
-produced; the UI layer makes a `no_ui` variant unnecessary here. The game answers the app's `party` request (members, levels, HP) from
+produced; the UI layer makes a `no_ui` variant unnecessary here. The game answers the app's `party` request (members, levels, total EXP, HP) from
 a snapshot refreshed once per second.
