@@ -35,6 +35,10 @@ bool WantsTitleSwap(std::uint32_t blob, std::uint32_t sid);
 // guest string address, or 0 to leave `result` alone.
 std::uint32_t TitleOverrideFor(std::uint8_t* base, std::uint32_t result);
 
+// Shrinks the heading TitleOverrideFor named once it is built, when its word is
+// wider than the plate. Called every tick; does the work once per build.
+void FitHeading(PPCContext& ctx, std::uint8_t* base);
+
 // Called from the sub_821F2F38 hook in eternalsonata_options.cpp, which owns
 // that hook. While the Achievements screen is up, hands the interpreter an
 // edited copy of the Music gallery's display list with the playback button

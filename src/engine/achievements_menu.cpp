@@ -33,6 +33,8 @@
 #include "generated/eternalsonata_init.h"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <set>
@@ -179,6 +181,19 @@ constexpr std::uint32_t kObjectManagerAddr = 0x824CF500u;
 // dword_82555690, the text manager every string object belongs to.
 constexpr std::uint32_t kTextManagerAddr = 0x82555690u;
 
+// Text records hang off dword_82557568, linked at +932; sub_821D8D50 lays one
+// out at the point size at +476 and wraps it at the box width at +844.
+constexpr std::uint32_t kTextListAddr = 0x82557568u;
+constexpr std::uint32_t kTextNextOffset = 932u;
+constexpr std::uint32_t kTextSizeOffset = 476u;
+constexpr std::uint32_t kTextBoxWidthOffset = 844u;
+
+// The UI root, and in the screen it builds, the text object slots and their
+// count.
+constexpr std::uint32_t kUiRootAddr = 0x824400E4u;
+constexpr std::uint32_t kScreenTexts = 384u;
+constexpr std::uint32_t kScreenTextCount = 640u;
+
 // Which language block of a BTX blob the game is reading: 0 JPN, 1 USA, 2 GBR,
 // 3 FRA, 4 ITA, 5 DEU, 6 ESP.
 constexpr std::uint32_t kLanguageIndexAddr = 0x8243D370u;
@@ -281,6 +296,11 @@ std::uint32_t g_prompt_string = 0;
 std::uint32_t g_reveal_string = 0;
 std::uint32_t g_score_string = 0;
 std::uint32_t g_screen_title_string = 0;
+// The heading's slot in the screen's text list, noted while the screen is
+// built, and whether it has been fitted to its box since.
+std::uint32_t g_heading_slot = 0xFFFFFFFFu;
+bool g_heading_fitted = true;
+std::uint32_t g_heading_scratch = 0;
 std::uint32_t g_list_copy = 0;
 std::uint32_t g_list_copy_words = 0;
 std::uint32_t g_description_string = 0;
@@ -349,6 +369,11 @@ std::string LocalText(const char* const (&table)[7], std::uint32_t language) {
 }
 
 std::uint32_t g_built_language = 0;
+
+// The screen a UI root is building or showing.
+std::uint32_t ScreenOf(std::uint8_t* base, std::uint32_t ui) {
+  return REX_LOAD_U32(ui + 4u * (REX_LOAD_U8(ui + 2833u) + 709u));
+}
 
 // Builds the row tables from the host catalogue, in id order, again whenever
 // the text language changes. Which tab a row lands in follows its id, so a
@@ -898,6 +923,13 @@ std::uint32_t TitleOverrideFor(std::uint8_t* base, std::uint32_t result) {
     return 0;
   }
   const std::string text = ReadGuestString(base, result);
+  // Its text object is the next one the screen adds.
+  if (const std::uint32_t ui = REX_LOAD_U32(kUiRootAddr)) {
+    if (const std::uint32_t screen = ScreenOf(base, ui)) {
+      g_heading_slot = REX_LOAD_U8(screen + kScreenTextCount);
+      g_heading_fitted = false;
+    }
+  }
   // The heading carries the blob's own markup, "<g><m2>" and the like, ahead of
   // the word itself. Keep whatever it opened with and replace only the word.
   std::size_t at = 0;
@@ -919,6 +951,87 @@ std::uint32_t TitleOverrideFor(std::uint8_t* base, std::uint32_t result) {
                    text.substr(0, at) + (g_active ? AchievementsWord(base)
                                                   : scrapbook_menu::EntryLabel(base)));
   return g_screen_title_string;
+}
+
+void FitHeading(PPCContext& ctx, std::uint8_t* base) {
+  if (g_heading_fitted || !(g_active || scrapbook_menu::Active())) {
+    return;
+  }
+  const std::uint32_t ui = REX_LOAD_U32(kUiRootAddr);
+  const std::uint32_t screen = ui ? ScreenOf(base, ui) : 0u;
+  if (!screen || g_heading_slot >= REX_LOAD_U8(screen + kScreenTextCount)) {
+    return;
+  }
+  g_heading_fitted = true;
+  const std::uint32_t slot = REX_LOAD_U32(screen + kScreenTexts + 4u * g_heading_slot);
+  PPCContext call = ctx;
+  call.r3.u32 = ui;
+  call.r4.u32 = slot;
+  sub_821F6580(call, base);
+  const std::uint32_t handle = call.r3.u32;
+  std::uint32_t text = REX_LOAD_U32(kTextListAddr);
+  while (text && REX_LOAD_U32(text) != handle) {
+    text = REX_LOAD_U32(text + kTextNextOffset);
+  }
+  if (!handle || !text) {
+    return;
+  }
+  // Measured unwrapped: the box wraps instead of shrinking, which pushes the
+  // second line out of the plate.
+  const auto measure = [&] {
+    PPCContext m = ctx;
+    m.r3.u32 = kTextManagerAddr;
+    m.r4.u32 = handle;
+    m.r5.u64 = 1;
+    m.r6.u64 = 1;
+    sub_821D4598(m, base);
+    return static_cast<float>(m.r3.s32);
+  };
+  const float width = measure();
+  const float room = static_cast<float>(
+      static_cast<std::int16_t>(REX_LOAD_U16(text + kTextBoxWidthOffset)));
+  if (width <= room || room <= 0.0f || !g_screen_title_string) {
+    return;
+  }
+  // Glyph advances are rounded per character, so width is not proportional
+  // to size: start from the proportional guess and step down until it fits.
+  const float size = std::bit_cast<float>(REX_LOAD_U32(text + kTextSizeOffset));
+  float fitted = std::floor(size * room / width);
+  for (; fitted > 1.0f; fitted -= 1.0f) {
+    REX_STORE_U32(text + kTextSizeOffset, std::bit_cast<std::uint32_t>(fitted));
+    if (measure() < room) {
+      break;
+    }
+  }
+  call = ctx;
+  call.r3.u32 = kTextManagerAddr;
+  call.r4.u32 = handle;
+  call.r5.u32 = g_screen_title_string;
+  call.r6.s64 = -1;
+  sub_821D3890(call, base);
+  // Smaller text rides high in the line, so recentre it on the plate.
+  if (!g_heading_scratch) {
+    auto* mem = rex::system::kernel_memory();
+    g_heading_scratch = mem ? mem->SystemHeapAlloc(32, 0x20) : 0;
+    if (!g_heading_scratch) {
+      return;
+    }
+  }
+  call = ctx;
+  call.r3.u32 = g_heading_scratch;
+  call.r4.u32 = kObjectManagerAddr;
+  call.r5.u32 = slot;
+  sub_8217BF28(call, base);
+  const float y = std::bit_cast<float>(REX_LOAD_U32(g_heading_scratch + 4u));
+  REX_STORE_U32(g_heading_scratch + 4u, std::bit_cast<std::uint32_t>(y + (size - fitted) / 2.0f));
+  call = ctx;
+  call.r3.u32 = kObjectManagerAddr;
+  call.r4.u32 = slot;
+  call.r5.u32 = g_heading_scratch;
+  call.r6.u64 = 0;
+  call.r7.u64 = 0;
+  call.r8.s64 = -1;
+  sub_82178A88(call, base);
 }
 
 bool IsMusicScreenList(std::uint32_t list) {
@@ -1110,6 +1223,7 @@ REX_EXTERN(__imp__sub_821DD108);
 
 REX_HOOK_RAW(sub_821DD108) {
   __imp__sub_821DD108(ctx, base);
+  achievements_menu::FitHeading(ctx, base);
   if (scrapbook_menu::Active()) {
     scrapbook_menu::Tick(ctx, base);
     return;
