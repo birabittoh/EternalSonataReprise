@@ -22,6 +22,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/mod_plugin.h>
 
+#include "achievement_translation.h"
 #include "achievements_menu.h"
 #include "eternalsonata_achievement_api.h"
 #include "settings.h"
@@ -32,8 +33,22 @@ namespace {
 constexpr uint32_t kCustomIdMin = ETERNALSONATA_CUSTOM_ACHIEVEMENT_ID_MIN;
 constexpr uint32_t kCustomIdMax = ETERNALSONATA_CUSTOM_ACHIEVEMENT_ID_MAX;
 
-std::mutex g_mutex;              // guards g_custom_ids
+std::mutex g_mutex;              // guards g_custom_ids and g_custom_text
 std::set<uint32_t> g_custom_ids; // what this API handed out, still registered
+
+// What a mod registered, kept so the text can be resolved again when the
+// player switches language.
+struct CustomText {
+  std::string key;  // translation key, see NextTranslationKey
+  std::string name, description, locked;
+  struct Translation {
+    uint32_t language;
+    std::string name, description, locked;
+    bool has_name, has_description, has_locked;
+  };
+  std::vector<Translation> translations;  // first entry per language wins
+};
+std::map<uint32_t, CustomText> g_custom_text;
 
 rex::system::AchievementManager* Manager() {
   auto* kernel = rex::system::kernel_state();
@@ -65,23 +80,6 @@ void Fill(EternalSonataAchievement* out, const rex::system::AchievementInfo& inf
   out->unlocked_at = out->unlocked ? manager->GetUnlockTime(info.id) : 0u;
 }
 
-// The translation for the language the process booted in, or null. Picked once,
-// at registration, to match the stock catalogue, which the SDK reads out of the
-// XDBF in the boot language only.
-const EternalSonataAchievementTranslation* BootTranslation(
-    const EternalSonataCustomAchievementData* data) {
-  if (!data->translations || data->translation_count <= 0) {
-    return nullptr;
-  }
-  const uint32_t language = BootUserLanguageId();
-  for (int i = 0; i < data->translation_count; ++i) {
-    if (static_cast<uint32_t>(data->translations[i].language) == language) {
-      return &data->translations[i];
-    }
-  }
-  return nullptr;
-}
-
 // How many achievements each mod has registered, which is where the index in a
 // translation key comes from.
 std::map<std::string, int> g_mod_counts;  // under g_mutex
@@ -100,14 +98,37 @@ std::string NextTranslationKey(const char* mod_id, const char* key) {
          (key && key[0] ? std::string(key) : std::to_string(index));
 }
 
-// What a translation mod published for that key in the boot language, or null.
-// Mod-added languages come through here too, their declared id being what
-// BootUserLanguageId answers.
-const char* PublishedString(const char* prefix, const std::string& key) {
+// What a translation mod published for that key in `language`, or null.
+// Mod-added languages come through here too, by their declared id.
+const char* PublishedString(uint32_t language, const char* prefix, const std::string& key) {
   if (key.empty()) {
     return nullptr;
   }
-  return FindNativeString(BootUserLanguageId(), std::string(prefix) + key);
+  return FindNativeString(language, std::string(prefix) + key);
+}
+
+// A translation mod's strings first, then the author's own for `language`,
+// then what was registered.
+void Resolve(const CustomText& text, uint32_t language, rex::system::AchievementInfo& info) {
+  const CustomText::Translation* own = nullptr;
+  for (const auto& t : text.translations) {
+    if (t.language == language) {
+      own = &t;
+      break;
+    }
+  }
+  const auto pick = [&](const char* prefix, bool has, const std::string& translated,
+                        const std::string& fallback) {
+    if (const char* published = PublishedString(language, prefix, text.key))
+      return std::string(published);
+    return own && has ? translated : fallback;
+  };
+  info.label = pick("achv_name_", own && own->has_name, own ? own->name : "", text.name);
+  info.description = pick("achv_desc_", own && own->has_description,
+                          own ? own->description : "", text.description);
+  info.unachieved_description = pick("achv_desc_locked_", own && own->has_locked,
+                                     own ? own->locked : "",
+                                     text.locked.empty() ? info.description : text.locked);
 }
 
 std::vector<rex::system::AchievementInfo> SortedCatalogue(
@@ -120,6 +141,16 @@ std::vector<rex::system::AchievementInfo> SortedCatalogue(
 }
 
 }  // namespace
+
+bool TranslateCustomAchievement(rex::system::AchievementInfo& info, uint32_t language) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  const auto it = g_custom_text.find(info.id);
+  if (it == g_custom_text.end())
+    return false;
+  Resolve(it->second, language, info);
+  return true;
+}
+
 }  // namespace eternalsonata
 
 extern "C" REX_MOD_PLUGIN_EXPORT uint32_t EternalSonataAchievementAbiVersion(void) {
@@ -131,7 +162,7 @@ extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataIsAchievementSystemAvailable(v
 }
 
 extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataGetAchievementLanguage(void) {
-  return static_cast<int>(eternalsonata::BootUserLanguageId());
+  return static_cast<int>(eternalsonata::UserLanguageId());
 }
 
 extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataRegisterCustomAchievement(
@@ -161,31 +192,28 @@ extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataRegisterCustomAchievement(
     g_custom_ids.insert(id);
   }
 
-  // A translation mod's strings first, then the author's own for the boot
-  // language, then what was registered.
-  const EternalSonataAchievementTranslation* translated = BootTranslation(data);
-  const std::string key = NextTranslationKey(data->mod_id, data->key);
-  const char* name = PublishedString("achv_name_", key);
-  if (!name) {
-    name = translated && translated->name ? translated->name : data->name;
-  }
-  const char* description = PublishedString("achv_desc_", key);
-  if (!description) {
-    description = translated && translated->description ? translated->description
-                                                        : data->description;
-  }
-  const char* locked = PublishedString("achv_desc_locked_", key);
-  if (!locked) {
-    locked = translated && translated->locked_description
-                 ? translated->locked_description
-                 : data->locked_description;
+  CustomText text;
+  text.key = NextTranslationKey(data->mod_id, data->key);
+  text.name = data->name;
+  text.description = data->description ? data->description : "";
+  text.locked = data->locked_description ? data->locked_description : "";
+  for (int i = 0; data->translations && i < data->translation_count; ++i) {
+    const auto& t = data->translations[i];
+    text.translations.push_back({static_cast<uint32_t>(t.language), t.name ? t.name : "",
+                                 t.description ? t.description : "",
+                                 t.locked_description ? t.locked_description : "",
+                                 t.name != nullptr, t.description != nullptr,
+                                 t.locked_description != nullptr});
   }
 
   rex::system::AchievementInfo info;
   info.id = id;
-  info.label = name;
-  info.description = description ? description : "";
-  info.unachieved_description = locked ? locked : info.description;
+  Resolve(text, UserLanguageId(), info);
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_custom_text[id] = std::move(text);
+  }
+  const std::string name = info.label;
   info.icon_path = data->icon_path ? data->icon_path : "";
   info.gamerscore = data->gamerscore > 0 ? static_cast<uint32_t>(data->gamerscore) : 0u;
   info.flags = data->secret ? 0u : rex::system::kAchievementFlagShowUnachieved;
@@ -210,6 +238,7 @@ extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataUnregisterCustomAchievement(in
     if (!g_custom_ids.erase(static_cast<uint32_t>(id))) {
       return ETERNALSONATA_ACHIEVEMENT_ERR_NO_SUCH_ACHIEVEMENT;
     }
+    g_custom_text.erase(static_cast<uint32_t>(id));
   }
 
   // The manager has no remove call, so the catalogue is replaced without it.

@@ -37,12 +37,12 @@
 // storage and re-unlock on startup.
 //
 // Localisation, two routes. A mod hands its own translations in with the
-// registration, as an array keyed by language id, and the host keeps the one the
-// game booted in. Anyone else translates it through the ordinary
+// registration, as an array keyed by language id, and the host shows the one for
+// the selected language, switching when the player does. Anyone else translates it through the ordinary
 // [language.strings] table, addressed by the registering mod's id and the index
 // of the achievement within it (`mod_id` below), which is also how a mod-added
 // language reaches it: the ids there are whatever the language mod declared, and
-// the boot language's id is what both routes match on.
+// the selected language's id is what both routes match on.
 //
 // Threading. Everything here is host state under a lock and is safe from any
 // thread, including the ImGui draw thread; nothing runs guest code, so there is
@@ -95,8 +95,7 @@ enum {
 
 // Language ids, the console's own (XLanguage). A mod that added a language of
 // its own uses whatever id it declared; EternalSonataGetAchievementLanguage
-// answers the one the process booted in, which is the only one that matters
-// since it cannot change without a restart.
+// answers the one currently selected.
 enum {
   ETERNALSONATA_LANGUAGE_ENGLISH = 1,
   ETERNALSONATA_LANGUAGE_JAPANESE = 2,
@@ -127,8 +126,8 @@ typedef struct EternalSonataCustomAchievementData {
   //     achv_name_shutterbug_five_photos,
   //     achv_desc_shutterbug_five_photos,
   //     achv_desc_locked_shutterbug_five_photos
-  // for the language it is translating into. Those are looked up when the
-  // achievement is registered and win over `translations` below, so a
+  // for the language it is translating into. Those are looked up whenever the
+  // language changes and win over `translations` below, so a
   // translation mod can correct or add a language the author never shipped.
   const char* mod_id;
 
@@ -162,8 +161,8 @@ typedef struct EternalSonataCustomAchievementData {
   // secret achievements behave. 0 to always show it.
   int32_t secret;
 
-  // Optional translations. The host keeps the entry whose `language` matches
-  // the language the game booted in and drops the rest, so the three fields
+  // Optional translations. The host shows the entry whose `language` matches
+  // the selected language, so the three fields
   // above are what a language nobody translated falls back to. Order does not
   // matter; the first entry for a language wins.
   const EternalSonataAchievementTranslation* translations;
@@ -197,9 +196,9 @@ typedef uint32_t (*EternalSonataAchievementAbiVersionFn)(void);
 // True once the catalogue is readable, i.e. once the runtime is up.
 typedef int (*EternalSonataIsAchievementSystemAvailableFn)(void);
 
-// The language the game booted in, as an ETERNALSONATA_LANGUAGE_* id, or 0 if
-// it is not known yet. Mods that would rather pick their own strings than hand
-// over a translation table can switch on this.
+// The selected language, as an ETERNALSONATA_LANGUAGE_* id, or 0 if it is not
+// known yet. It can change while the game runs; a mod that picks its own
+// strings rather than handing over a translation table should read it each time.
 typedef int (*EternalSonataGetAchievementLanguageFn)(void);
 
 // ---------------------------------------------------------------------------

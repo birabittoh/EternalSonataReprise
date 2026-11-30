@@ -448,8 +448,7 @@ Three limits worth knowing before you start:
   rule.
 * **Language changes apply live.** Every text lookup reads the guest's language
   index, so the host just moves it; a screen already open switches the next
-  time it is entered. Achievement names are the exception and stay in the boot
-  language until a restart.
+  time it is entered. Achievement text follows too.
 
 The list holds nine languages in total, five built in and four added, which is
 where the Options screen's Text row runs out of width for its two-letter codes.
@@ -1736,10 +1735,11 @@ Things worth knowing before you use it:
   shows both, which is what an achievement the player is meant to aim for wants.
 - **Your own translations come in with the registration.** Fill `translations`
   with one `EternalSonataAchievementTranslation` per language you have strings
-  for; the host keeps the entry matching the language the game booted in and
-  drops the rest, falling back to `name`/`description` for anything
+  for; the host shows the entry matching the selected language, switching
+  when the player does, and falls back to `name`/`description` for anything
   untranslated. To pick the strings yourself instead,
-  `EternalSonataGetAchievementLanguage()` answers the boot language. The status
+  `EternalSonataGetAchievementLanguage()` answers the selected language, which
+  can change while the game runs. The status
   menu folds them to Latin-1, so stay inside that (accents are fine, anything
   else draws as `?`).
 - **Set `mod_id` and `key` so other people can translate it.** The
@@ -1755,7 +1755,7 @@ Things worth knowing before you use it:
   (`shutterbug_0`), which is fine until you reorder or conditionally skip a
   registration and every existing translation shifts onto the wrong one.
 - **A language a mod added works for achievements too.** Both routes match on
-  the id of the language the game booted in, and for a mod-added language that
+  the id of the selected language, and for a mod-added language that
   is whatever id the language mod declared, so `[language.strings]` entries
   under it reach achievements exactly as they reach anything else this project
   draws.

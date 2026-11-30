@@ -373,8 +373,7 @@ std::string SelectedLanguageId();
 // draws into the game's own screens to come out translated.
 uint32_t UserLanguageId();
 
-// The same for the entry BootUserLanguageIndex names. Achievements stay on it:
-// the SDK reads their XDBF strings once, in the boot language.
+// The same for the entry BootUserLanguageIndex names.
 uint32_t BootUserLanguageId();
 
 // Points the guest at the donor BTX block when the boot language is one a mod

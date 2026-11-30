@@ -11,19 +11,27 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include <rex/runtime.h>
+#include <rex/system/achievement_manager.h>
 
 namespace eternalsonata {
 
-// Replaces the catalogue with the boot language's strings, then applies every
-// label, description and locked description a mod translated. Both
-// the F7 overlay and the unlock toast read the same catalogue, so one pass
-// covers both.
-//
-// Translation happens once, at startup, rather than at draw time: user_language
-// is a restart-required setting, so the language cannot change under a running
-// process anyway. Call from OnPostSetup, after the mods have registered and
-// after ApplyBootLanguageDonorSlot.
+// Registers the achievement icons and translates the catalogue into the boot
+// language. Call from OnPostSetup, after the mods have registered and after
+// ApplyBootLanguageDonorSlot.
 void ApplyAchievementTranslations(rex::Runtime* runtime);
+
+// Rebuilds the catalogue's text in XLanguage `language`: the title's own table
+// for it (or its donor's), then every label, description and locked description
+// a mod translated, then the mod-registered achievements. The F7 overlay, the
+// unlock toast and the status menu all read this catalogue. Called again
+// whenever the player switches language.
+void RetranslateAchievements(uint32_t language);
+
+// Resolves a mod-registered achievement's text in `language`. False when `info`
+// is not one. Defined in achievement_system.cpp, which keeps what was registered.
+bool TranslateCustomAchievement(rex::system::AchievementInfo& info, uint32_t language);
 
 }  // namespace eternalsonata

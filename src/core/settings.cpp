@@ -3,6 +3,7 @@
 
 #include "settings.h"
 
+#include "achievement_translation.h"
 #include "eternalsonata_asset_system.h"
 #include "eternalsonata_battle_api.h"
 #include "eternalsonata_options_api.h"
@@ -2825,6 +2826,7 @@ void ApplyUserLanguage(int index) {
   SaveUserSettings();
   InvalidateUiTextLanguage();
   WriteGuestTextLanguage(options[index].btx_slot);
+  RetranslateAchievements(uint32_t(std::strtoul(options[index].id, nullptr, 10)));
 }
 
 }  // namespace

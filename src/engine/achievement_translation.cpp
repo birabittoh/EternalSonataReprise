@@ -4,6 +4,8 @@
 #include "achievement_translation.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <span>
 #include <string>
@@ -16,6 +18,7 @@
 #include <rex/system/kernel_state.h>
 
 #include "achievement_text.generated.h"
+#include "achievements_menu.h"
 #include "icon.generated.h"
 #include "settings.h"
 
@@ -29,10 +32,28 @@ std::string KeyFor(const char* prefix, uint32_t id) {
   return std::string(prefix) + std::to_string(id);
 }
 
-// The boot language's own table, else the built-in language a mod language
-// borrows its BTX block from (the live cvar), else English.
+// The built-in language whose BTX block `language` reads: itself, or the one a
+// mod language borrows its slot from. Built-ins come first in the list.
+uint32_t DonorOf(uint32_t language) {
+  const auto options = GetLanguageOptions();
+  const auto id_of = [](const LanguageOption& o) {
+    return uint32_t(std::strtoul(o.id, nullptr, 10));
+  };
+  for (const auto& option : options) {
+    if (id_of(option) != language || !option.btx_slot)
+      continue;
+    for (const auto& donor : options) {
+      if (donor.btx_slot && std::strcmp(donor.btx_slot, option.btx_slot) == 0)
+        return id_of(donor);
+    }
+  }
+  return language;
+}
+
+// The language's own table, else its donor's, else the language the guest was
+// pointed at instead (a release without that text), else English.
 std::span<const AchievementText> TextFor(uint32_t language) {
-  for (const uint32_t id : {language, REXCVAR_GET(user_language), 1u}) {
+  for (const uint32_t id : {language, DonorOf(language), REXCVAR_GET(user_language), 1u}) {
     if (id < std::size(kAchievementTextByLanguage) && !kAchievementTextByLanguage[id].empty())
       return kAchievementTextByLanguage[id];
   }
@@ -52,7 +73,13 @@ void ApplyAchievementTranslations(rex::Runtime* runtime) {
                                        image.size);
   }
 
-  const uint32_t language = BootUserLanguageId();
+  RetranslateAchievements(BootUserLanguageId());
+}
+
+void RetranslateAchievements(uint32_t language) {
+  auto* kernel = rex::system::kernel_state();
+  if (!kernel)
+    return;
   const auto loaded = kernel->achievements().ListAchievements();
   const auto text = TextFor(language);
   std::vector<rex::system::AchievementInfo> catalogue;
@@ -96,7 +123,13 @@ void ApplyAchievementTranslations(rex::Runtime* runtime) {
     }
     translated += touched ? 1 : 0;
   }
+  // Mod-registered achievements, kept and resolved again in this language.
+  for (auto info : loaded) {
+    if (TranslateCustomAchievement(info, language))
+      catalogue.push_back(std::move(info));
+  }
   kernel->achievements().ReplaceAchievements(std::move(catalogue));
+  achievements_menu::InvalidateRows();
   if (translated)
     REXLOG_INFO("[achievements] {} of {} translated for language {}", translated,
                 kernel->achievements().ListAchievements().size(), language);
