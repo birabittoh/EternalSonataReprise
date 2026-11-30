@@ -8,6 +8,13 @@ name = "EternalSonataBowSightArm"
 registers = ["f31"]
 jump_address_on_true = 0x821CE6E0
 
+# Beat's battle camera shutter, gated on an exact equality against motion
+# frame 118.0; without it battle photographs never reach the album.
+[[midasm_hook]]
+address = 0x82193948
+name = "EternalSonataBattlePhotoShutter"
+registers = ["f31"]
+
 # Baked effect colour tables, sampled on animation frame starts like stock 30
 # fps so loops that fade out their last frame stop flickering.
 [[midasm_hook]]

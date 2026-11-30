@@ -659,6 +659,21 @@ REX_HOOK_RAW(sub_82209478) {
   WriteGuestFloat(ctx.r3.u32 + 168u, 0.0f);
 }
 
+// Beat's battle camera queues the shot (sub_82193448) only when its motion
+// frame equals 118.0 exactly (sub_821936A8 at 0x82193948), which wall clock
+// stepping steps over, so no photograph was ever taken. Snap the frame that
+// crosses 118 onto it; the bound skips a stale value from an earlier motion.
+extern "C++" void EternalSonataBattlePhotoShutter(PPCRegister& f31) {
+  constexpr double kShutterFrame = 118.0;
+  constexpr double kMaxStep = 2.5;  // one stock 30 fps step is 2.0 frames
+  static double previous = 0.0;
+  const double frame = f31.f64;
+  if (previous < kShutterFrame && frame > kShutterFrame && frame - previous <= kMaxStep) {
+    f31.f64 = kShutterFrame;
+  }
+  previous = frame;
+}
+
 // sub_821FA4A0(album, index) -> i32: a photograph's sale price. The shop's
 // offer, the album's price label and the sale's total all come from here.
 // The PS3 build prices by score alone (its sub_214160), with no floor of 1.
