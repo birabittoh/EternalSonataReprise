@@ -23,9 +23,10 @@ link.
 In game, the Companion App row on the last fixed Options page does the same
 with the game's own Yes/No dialog: it asks the server for a code, shows the QR
 above the dialog and the code in its text, and Yes opens the link in the
-browser. Once paired, the row offers to unpair instead. The QR is a 256x256
-R5G6B5 texture made and filled the way the album makes its thumbnails
-(`ShowCompanionQr` in `eternalsonata_options.cpp`).
+browser. Once paired, the row offers to unpair instead. The QR is a 192x192
+A8R8G8B8 texture made and filled the way the album makes its thumbnails, drawn in
+a frame of the dialog's own kind (`ShowCompanionQr` in
+`eternalsonata_options.cpp`).
 
 ## Binds
 

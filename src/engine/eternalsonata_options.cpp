@@ -3939,6 +3939,7 @@ constexpr u32 kMenuInputHold = 428;
 // Long enough to swallow the press that answered the dialog.
 constexpr u32 kMenuInputResume = 10;
 constexpr u32 kSfxCancel = 3;
+constexpr u32 kSfxConfirm = 5;
 // Ticks to wait for the text node before calling the dialog lost.
 constexpr int kQuitNodeGrace = 60;
 
@@ -4000,7 +4001,7 @@ void CompanionWaitTick(u8* base) {
 
 // The pairing QR, above the dialog. Its texture is made the way the album makes
 // its thumbnails (sub_821F9F38): a type 6 handle on a descriptor naming a
-// tiled R5G6B5 surface, filled through LockRect. The image object is the one
+// tiled A8R8G8B8 surface, filled through LockRect. The image object is the one
 // sub_821EF0E8 makes for any image, given the handle instead of an image id.
 REX_EXTERN(__imp__sub_820F8D80);  // descriptor init
 REX_EXTERN(__imp__sub_82176398);  // handle from a descriptor
@@ -4010,9 +4011,10 @@ REX_EXTERN(__imp__sub_8225C460);  // UnlockRect
 REX_EXTERN(__imp__sub_821EF0E8);  // image object
 REX_EXTERN(__imp__sub_821ECC98);  // removes a screen object; kind 2 is an image
 REX_EXTERN(__imp__sub_82176BD0);  // frees a handle
+REX_EXTERN(__imp__sub_821EED00);  // window frame, as the dialog's own boxes
 
-constexpr u32 kQrSide = 256;
-constexpr u32 kQrFormat = 0x28280144;  // D3DFMT_R5G6B5, tiled
+constexpr u32 kQrSide = 192;
+constexpr u32 kQrFormat = 0x18280186;  // D3DFMT_A8R8G8B8, tiled
 constexpr u32 kQrScratchBytes = 0x200;
 // In the scratch block: the descriptor, LockRect's output and rect, the scale.
 constexpr u32 kQrDesc = 0;
@@ -4029,10 +4031,26 @@ constexpr u32 kDescHeightF = 0x68;
 // The layer byte the dialog is built under (sub_82206028).
 constexpr u32 kUiBuildLayer = 0xB12;
 constexpr u8 kDialogLayer = 10;
-// Centred above the dialog's frame, which is drawn from about y 322 for a two
-// line question; any lower and the QR shows through the frame's inner edge.
-constexpr double kQrX = 640.0 - kQrSide / 2.0;
-constexpr double kQrY = 322.0 - kQrSide - 10.0;
+// The QR sits in a frame of its own, centred above the dialog's, whose border
+// starts at about y 322 for a two line question.
+constexpr u32 kQrPad = 8;
+constexpr u32 kQrFrameSide = kQrSide + 2 * kQrPad;
+constexpr u32 kQrFrameX = 640 - kQrFrameSide / 2;
+constexpr u32 kQrFrameY = 322 - 12 - kQrFrameSide;
+constexpr double kQrX = kQrFrameX + kQrPad;
+constexpr double kQrY = kQrFrameY + kQrPad;
+// Inverted: the text's cream on the frame's own fill, which shows through the
+// transparent rest. Transparent texels keep the colour so filtering does not
+// darken the module edges.
+constexpr u32 kQrInk = 0xFFFFF2B8;
+constexpr u32 kQrClear = 0x00FFF2B8;
+// Y swaps to ink on parchment, for phones that do not read inverted codes.
+constexpr u32 kQrPaperInk = 0xFF2A1A0A;
+constexpr u32 kQrPaper = 0xFFF6ECD0;
+constexpr u32 kBtnY = 0x8000u;
+constexpr u32 kSfxCursor = 4;
+bool g_qr_paper = false;
+constexpr u32 kQrQuiet = 2;  // modules
 // sub_821EF0E8's stack arguments: the slot (0xFF for the next free one) and
 // whether r4 is an image id to translate rather than a handle.
 constexpr u32 kArgSlot = 0x57;
@@ -4041,16 +4059,20 @@ constexpr u32 kArgTranslate = 0x5F;
 u32 g_qr_scratch = 0;
 u32 g_qr_texture = 0xFFFFFFFFu;
 u32 g_qr_image = 0xFFFFFFFFu;
+u32 g_qr_frame = 0xFFFFFFFFu;
 
-// Xenos 2D tiled offset of 2 byte texel (x, y), as in photo_system.cpp.
-u32 TiledOffset16(u32 x, u32 y, u32 pitch_macro_tiles) {
-  const u32 outer = ((y >> 5) * pitch_macro_tiles + (x >> 5)) << 6;
-  const u32 inner = (((y >> 1) & 7) << 3) | (x & 7);
-  const u32 oib = (outer | inner) << 1;
-  const u32 bank = (y >> 4) & 1;
-  const u32 pipe = ((x >> 3) & 3) ^ (((y >> 3) & 1) << 1);
-  return ((y & 1) << 4) | (pipe << 6) | (bank << 11) | (oib & 0xF) | (((oib >> 4) & 1) << 5) |
-         (((oib >> 5) & 7) << 8) | ((oib >> 8) << 12);
+// Xenos 2D tiled byte offset of texel (x, y) on a surface `width` texels wide
+// (a multiple of 32), from xenia's texture_util.cc.
+u32 TiledOffset(u32 x, u32 y, u32 width, u32 log2_bpp) {
+  u32 macro = ((y >> 5) * (width >> 5)) << (log2_bpp + 7);
+  u32 micro = ((y & 6) << 2) << log2_bpp;
+  const u32 outer = macro + ((micro & ~0xFu) << 1) + (micro & 0xF) +
+                    ((y & 8) << (3 + log2_bpp)) + ((y & 1) << 4);
+  macro = (x >> 5) << (log2_bpp + 7);
+  micro = (x & 7) << log2_bpp;
+  const u32 offset = outer + macro + ((micro & ~0xFu) << 1) + (micro & 0xF);
+  return ((offset & ~0x1FFu) << 3) + ((offset & 0x1C0) << 2) + (offset & 0x3F) +
+         ((y & 16) << 7) + (((((y & 8) >> 2) + (x >> 3)) & 3) << 6);
 }
 
 u32 CallGuestRet(PPCContext& ctx, u8* base, void (*fn)(PPCContext&, u8*), u32 r3, u32 r4 = 0,
@@ -4065,18 +4087,17 @@ u32 CallGuestRet(PPCContext& ctx, u8* base, void (*fn)(PPCContext&, u8*), u32 r3
   return call.r3.u32;
 }
 
-// Black modules on white with a four module quiet zone; 0xFFFF and 0 read the
-// same in either byte order.
+// Texels are big endian ARGB words.
 bool FillQr(PPCContext& ctx, u8* base, u32 texture, const std::string& text) {
   int side = 0;
   const std::vector<uint8_t> modules = eternalsonata::CompanionQrModules(text, &side);
-  const u32 cells = static_cast<u32>(side) + 8;
+  const u32 cells = static_cast<u32>(side) + 2 * kQrQuiet;
   if (modules.empty() || cells > kQrSide) {
     REXLOG_WARN("[options] companion QR: {} modules do not fit", side);
     return false;
   }
   const u32 cell = kQrSide / cells;
-  const u32 margin = (kQrSide - cell * cells) / 2 + 4 * cell;
+  const u32 margin = (kQrSide - cell * cells) / 2 + kQrQuiet * cell;
   // Heap addresses, below the image GuestPtr accepts.
   auto valid = [](u32 v) { return v != 0 && v != 0xFFFFFFFFu; };
   const u32 object = CallGuestRet(ctx, base, __imp__sub_8217BED0, kTextRegistry, texture);
@@ -4108,7 +4129,8 @@ bool FillQr(PPCContext& ctx, u8* base, u32 texture, const std::string& text) {
         const u32 my = (y - margin) / cell;
         dark = mx < size && my < size && modules[my * size + mx];
       }
-      REX_STORE_U16(bits + TiledOffset16(x, y, kQrSide / 32), dark ? 0 : 0xFFFF);
+      const u32 texel = g_qr_paper ? (dark ? kQrPaperInk : kQrPaper) : (dark ? kQrInk : kQrClear);
+      REX_STORE_U32(bits + TiledOffset(x, y, kQrSide, 2), texel);
     }
   }
   CallGuestRet(ctx, base, __imp__sub_8225C460, d3d, 0);
@@ -4166,16 +4188,23 @@ void RedrawCompanionValue(u8* base) {
   }
 }
 
-void HideCompanionQr(PPCContext& ctx, u8* base) {
-  if (g_qr_image != 0xFFFFFFFFu) {
-    PPCContext call = ctx;
-    call.r3.u64 = REX_LOAD_U32(g_confirm_root);
-    call.r4.u64 = 2;
-    call.r5.u64 = g_qr_image;
-    call.r6.s64 = -1;
-    __imp__sub_821ECC98(call, base);
-    g_qr_image = 0xFFFFFFFFu;
+// Kind 2 is an image, 3 a frame (see sub_822062D0).
+void RemoveScreenObject(PPCContext& ctx, u8* base, u32 kind, u32& id) {
+  if (id == 0xFFFFFFFFu) {
+    return;
   }
+  PPCContext call = ctx;
+  call.r3.u64 = REX_LOAD_U32(g_confirm_root);
+  call.r4.u64 = kind;
+  call.r5.u64 = id;
+  call.r6.s64 = -1;
+  __imp__sub_821ECC98(call, base);
+  id = 0xFFFFFFFFu;
+}
+
+void HideCompanionQr(PPCContext& ctx, u8* base) {
+  RemoveScreenObject(ctx, base, 2, g_qr_image);
+  RemoveScreenObject(ctx, base, 3, g_qr_frame);
   if (g_qr_texture != 0xFFFFFFFFu) {
     CallGuestRet(ctx, base, __imp__sub_82176BD0, kTextRegistry, g_qr_texture);
     g_qr_texture = 0xFFFFFFFFu;
@@ -4208,6 +4237,22 @@ void ShowCompanionQr(PPCContext& ctx, u8* base, const std::string& url) {
   }
 
   const u32 ui = REX_LOAD_U32(g_confirm_root);
+  const u8 layer = REX_LOAD_U8(ui + kUiBuildLayer);
+  REX_STORE_U8(ui + kUiBuildLayer, kDialogLayer);
+  {
+    PPCContext call = ctx;
+    call.r3.u64 = ui;
+    call.r4.u64 = 4;
+    call.r5.u64 = kQrFrameX;
+    call.r6.u64 = kQrFrameY;
+    call.r7.u64 = kQrFrameSide;
+    call.r8.u64 = kQrFrameSide;
+    call.r9.u64 = 0;
+    call.r10.u64 = 0;
+    __imp__sub_821EED00(call, base);
+    g_qr_frame = call.r3.u32;
+  }
+
   const u32 scale = g_qr_scratch + kQrScale;
   REX_STORE_U32(scale, std::bit_cast<u32>(1.0f));
   REX_STORE_U32(scale + 4, std::bit_cast<u32>(1.0f));
@@ -4224,8 +4269,8 @@ void ShowCompanionQr(PPCContext& ctx, u8* base, const std::string& url) {
   call.r8.s64 = -1;
   call.r9.u64 = 0;
   call.r10.u64 = 1;
-  const u8 layer = REX_LOAD_U8(ui + kUiBuildLayer);
-  REX_STORE_U8(ui + kUiBuildLayer, kDialogLayer);
+  // One layer up, over the frame's fill.
+  REX_STORE_U8(ui + kUiBuildLayer, kDialogLayer + 1);
   __imp__sub_821EF0E8(call, base);
   REX_STORE_U8(ui + kUiBuildLayer, layer);
   g_qr_image = call.r3.u32;
@@ -4371,7 +4416,22 @@ bool ConfirmPoll(PPCContext& ctx, u8* base, u32 menu) {
   }
   ++g_quit_ticks;
   const int answer = QuitAnswer(base);
-  if (answer == 0 || (answer < 0 && g_quit_ticks < kQuitNodeGrace)) {
+  // Pairing finishes on the phone, which is the answer the question waits for.
+  const bool paired = g_confirm_kind == ConfirmKind::kCompanion &&
+                      eternalsonata::GetCompanionPairing().paired;
+  // Latched on our own observation, like the row input: the pressed mask stays
+  // set for a whole guest frame.
+  static u32 s_prev_pressed = 0;
+  const u32 pressed = REX_LOAD_U32(kPad0 + kPadPressed);
+  const u32 fresh = pressed & ~s_prev_pressed;
+  s_prev_pressed = pressed;
+  if (g_confirm_kind == ConfirmKind::kCompanion && (fresh & kBtnY) &&
+      g_qr_texture != 0xFFFFFFFFu) {
+    g_qr_paper = !g_qr_paper;
+    FillQr(ctx, base, g_qr_texture, g_companion_url);
+    PlayMenuSfx(base, kSfxCursor);
+  }
+  if (!paired && (answer == 0 || (answer < 0 && g_quit_ticks < kQuitNodeGrace))) {
     return true;
   }
   HideCompanionQr(ctx, base);
@@ -4397,7 +4457,11 @@ bool ConfirmPoll(PPCContext& ctx, u8* base, u32 menu) {
   if (GuestPtr(menu)) {
     REX_STORE_U32(menu + kMenuInputHold, kMenuInputResume);
   }
-  if (answer == 1 && g_confirm_kind == ConfirmKind::kVersion) {
+  if (paired) {
+    REXLOG_INFO("[options] companion paired, dialog closed");
+    PlayMenuSfx(base, kSfxConfirm);
+    RedrawCompanionValue(base);
+  } else if (answer == 1 && g_confirm_kind == ConfirmKind::kVersion) {
     REXLOG_INFO("[options] version change confirmed");
     eternalsonata::RestartIntoStartScreen();
   } else if (answer == 1 && g_confirm_kind == ConfirmKind::kUpdate) {
