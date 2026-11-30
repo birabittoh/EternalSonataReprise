@@ -88,6 +88,12 @@ the game logs a warning (`server ignored unknown ids`).
   the items you ever held even after you sell them or load an older save. It is
   read on the game thread from the item and equipment APIs every second,
   nothing waits on the network, and nothing is sent before a save is loaded.
+* The photo album: for each photograph in display order its score, grade
+  (best, middle, worst), how far it has developed, and when you took it (the
+  time the companion saw it appear; photographs already in a loaded save have
+  no time). Each picture is also uploaded once, as a JPEG of the photograph
+  itself, about three seconds after it is taken. Read from the photo API every
+  second on the game thread; nothing waits on the network.
 * Native achievement unlock state (ids 1 to 22). Achievements added by mods are
   not sent.
 * Screenshots: the game image only, never the pairing dialog or other overlays,

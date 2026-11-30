@@ -82,6 +82,7 @@ ES_API(EternalSonataGetPianoMusic);
 ES_API(EternalSonataGetMusicTracks);
 ES_API(EternalSonataGetPhotoCount);
 ES_API(EternalSonataGetPhotos);
+ES_API(EternalSonataGetPhotoImage);
 ES_API(EternalSonataGetOwnedItemCount);
 ES_API(EternalSonataGetGold);
 ES_API(EternalSonataGetAchievements);
@@ -181,6 +182,7 @@ struct State {
   std::map<std::string, int64_t> counters;
   std::map<std::string, int64_t> maxes;
   std::map<std::string, int64_t> area_time;  // "<first|encore>/<slug>" -> seconds
+  std::map<std::string, int64_t> photo_times;  // album key -> unix capture time, 0 unknown
   std::set<std::string> areas;
   bool dirty = false;
   Clock::time_point last_save{};
@@ -218,6 +220,8 @@ struct State {
   int playing = -1;
   int64_t last_play_time = -1;
   Clock::time_point play_time_moved{};
+  bool album_adopted = false;
+  std::map<std::string, Clock::time_point> photo_seen;
   std::string party_json = "{\"members\":[]}";
 
   // Area time: the slug of the current area and the fraction of a second owed.
@@ -273,6 +277,8 @@ void Save(bool force) {
   dump("maxes", g->maxes);
   o << ',';
   dump("area_time", g->area_time);
+  o << ',';
+  dump("photo_times", g->photo_times);
   o << ",\"areas\":[";
   bool first = true;
   for (const auto& a : g->areas) {
@@ -318,6 +324,7 @@ void Load() {
   read("counters", g->counters);
   read("maxes", g->maxes);
   read("area_time", g->area_time);
+  read("photo_times", g->photo_times);
   DropRetired();
   auto it = root.obj.find("areas");
   if (it != root.obj.end() && it->second.kind == Json::kArr)
@@ -634,6 +641,51 @@ void UpdateInventory() {
   rcomp_set_inventory(items.data(), static_cast<int>(items.size()), holders, chars);
 }
 
+// The in-game album, in display order. A photo is keyed by record slot and capture
+// clock, so a reused slot gets a new key. Capture time is the host time the key was
+// first seen while playing; keys adopted from a save or at startup stay 0. At most
+// one picture is read per poll. g->mu held.
+void UpdateAlbum(const EternalSonataPhoto* photos, int n) {
+  constexpr int kW = ETERNALSONATA_PHOTO_IMAGE_WIDTH;
+  constexpr int kH = ETERNALSONATA_PHOTO_IMAGE_HEIGHT;
+  const auto now = Clock::now();
+  const bool adopt = !g->album_adopted || g->playing != 1 || InLoadWindow();
+  std::vector<std::string> keys(n);
+  std::vector<rcomp_album_entry> entries(n);
+  for (int i = 0; i < n; ++i) {
+    const auto& p = photos[i];
+    keys[i] = "p" + std::to_string(p.record) + "_" + std::to_string(p.taken_time);
+    if (!g->photo_times.count(keys[i])) {
+      g->photo_times[keys[i]] = adopt ? 0 : NowUnix();
+      g->dirty = true;
+    }
+    if (!g->photo_seen.count(keys[i])) g->photo_seen[keys[i]] = now;
+    // The haze starts at 0.9 on a fresh photo, so rescale it to 0..1.
+    const double develop =
+        p.is_blank ? 1.0 : std::clamp(static_cast<double>(p.development) / 0.9, 0.0, 1.0);
+    entries[i] = {keys[i].c_str(), p.score, p.rank, develop, g->photo_times[keys[i]]};
+  }
+  g->album_adopted = true;
+  rcomp_set_album(entries.data(), n);
+
+  static std::vector<uint8_t> buf(static_cast<size_t>(kW) * kH * 4);
+  for (int i = 0; i < n; ++i) {
+    if (photos[i].is_blank || now - g->photo_seen[keys[i]] < std::chrono::seconds(3)) continue;
+    if (rcomp_album_wants_image(keys[i].c_str()) != 1) continue;
+    if (EternalSonataGetPhotoImage(photos[i].record, buf.data(), kW * 4) !=
+        ETERNALSONATA_PHOTO_OK)
+      continue;
+    // Pure black means the GPU copy has not landed yet; try again next poll.
+    const uint32_t* px = reinterpret_cast<const uint32_t*>(buf.data());
+    bool lit = false;
+    for (size_t k = 0; k < static_cast<size_t>(kW) * kH && !lit; ++k) lit = (px[k] & 0x00FFFFFFu) != 0;
+    if (!lit) continue;
+    // RCOMP_ERR_LIMIT just means the queue is full; the next poll retries.
+    rcomp_submit_album_image_rgba(keys[i].c_str(), buf.data(), kW, kH, kW * 4);
+    break;
+  }
+}
+
 // Returns whether the player is on the field. g->mu held.
 bool UpdatePlayerLocation() {
   constexpr float kMoveThreshold = 0.05f;
@@ -941,6 +993,7 @@ void Poll() {
       best |= album[i].rank == ETERNALSONATA_PHOTO_RANK_BEST;
     if (best) Latch("photo_best");
     else if (!g->latched.count("photo_best")) rcomp_set_milestone("photo_best", 0, 0);
+    if (n >= 0) UpdateAlbum(album, std::min(n, ETERNALSONATA_PHOTO_CAPACITY));
   }
 
   // Plain stats.
