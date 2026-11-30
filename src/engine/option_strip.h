@@ -26,7 +26,7 @@ std::uint32_t ScrapbookLabelOverride(std::uint8_t* base, std::uint32_t sid);
 // opens can head itself with the same word.
 std::string AchievementsWord(const std::uint8_t* base);
 
-// A mod's [language.strings] translation of `key` for the boot language,
+// A mod's [language.strings] translation of `key` for the selected language,
 // encoded for the text block the menu is drawn from; empty when there is none.
 std::string ModText(const std::uint8_t* base, const char* key);
 

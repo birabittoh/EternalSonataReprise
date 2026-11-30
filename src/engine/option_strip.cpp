@@ -474,18 +474,20 @@ std::string ModText(const std::uint8_t* base, const char* key) {
   static constexpr const char* kFourcc[7] = {"JPN ", "USA ", "GBR ", "FRA ",
                                              "ITA ", "DEU ", "ESP "};
   const char* fourcc = kFourcc[language < 7u ? language : 1u];
-  // Cached per key and block, so a string that does not encode warns once
-  // rather than on every lookup.
+  // The live selection rather than the boot one: the guest switches text
+  // blocks without a restart, and these labels are looked up on every build.
+  const std::uint32_t id = eternalsonata::UserLanguageId();
+  // Cached per language, block and key, so a string that does not encode warns
+  // once rather than on every lookup.
   static std::mutex mutex;
   static std::map<std::string, std::string> cache;
   std::lock_guard<std::mutex> lock(mutex);
-  const std::string cache_key = std::string(fourcc) + key;
+  const std::string cache_key = std::to_string(id) + fourcc + key;
   if (const auto it = cache.find(cache_key); it != cache.end()) {
     return it->second;
   }
   std::string& out = cache[cache_key];
-  const char* utf8 = eternalsonata::FindNativeString(
-      eternalsonata::BootUserLanguageId(), key);
+  const char* utf8 = eternalsonata::FindNativeString(id, key);
   std::string error;
   if (utf8 && !eternalsonata::assets::TranscodeToGameEncoding(utf8, fourcc, out,
                                                               &error)) {
