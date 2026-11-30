@@ -34,8 +34,8 @@ class ForceLoadArea {
   // KernelState and the runtime are both live (OnPostSetup).
   void Bind(rex::Runtime* runtime);
 
-  // Queues an area id (e.g. "hno01") to be force-loaded via sub_820FAFB0 on
-  // the next guest-frame tick. Thread-safe; safe to call from the ImGui draw
+  // Queues an area id (e.g. "hno01", or "uns16@8005" for a Unison node) to
+  // be force-loaded via sub_820FAFB0 on the next guest-frame tick. Thread-safe; safe to call from the ImGui draw
   // thread.
   void Request(std::string area_id);
 
@@ -53,6 +53,7 @@ ForceLoadArea& GetForceLoadArea();
 // Expose warp data for the field resume hook to apply (used by field_player_model_override.cpp)
 std::mutex& GetWarpMutex();
 uint32_t& GetWarpEncodedDword();
+uint32_t& GetWarpNode();  // Unison node, 0 for the layout's first
 bool& GetWarpPending();
 
 }  // namespace eternalsonata

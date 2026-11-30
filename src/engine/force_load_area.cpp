@@ -37,6 +37,7 @@ constexpr uint32_t kRealTransitionFlags = 0xA100u;
 // Pending warp data, written by Request and read by the resume hook
 std::mutex g_warp_mutex;
 uint32_t g_warp_encoded_dword = 0;
+uint32_t g_warp_node = 0;
 bool g_warp_pending = false;
 
 }  // namespace
@@ -70,6 +71,17 @@ void ForceLoadArea::Tick() {
   }
   if (area_id.empty()) {
     return;
+  }
+
+  // "uns16@8005" picks the Unison node; layouts are shared by many nodes.
+  uint32_t node = 0;
+  if (const auto at = area_id.find('@'); at != std::string::npos) {
+    try {
+      node = std::stoul(area_id.substr(at + 1));
+    } catch (...) {
+      return;
+    }
+    area_id.erase(at);
   }
 
   // Normalize: strip ".e" if present, uppercase, extract 3-letter prefix + numeric suffix
@@ -109,6 +121,7 @@ void ForceLoadArea::Tick() {
   {
     std::lock_guard<std::mutex> lock(g_warp_mutex);
     g_warp_encoded_dword = encoded_dword;
+    g_warp_node = node;
     g_warp_pending = true;
   }
 }
@@ -121,6 +134,7 @@ ForceLoadArea& GetForceLoadArea() {
 // Expose warp data for the field_player_model_override hook to apply
 std::mutex& GetWarpMutex() { return g_warp_mutex; }
 uint32_t& GetWarpEncodedDword() { return g_warp_encoded_dword; }
+uint32_t& GetWarpNode() { return g_warp_node; }
 bool& GetWarpPending() { return g_warp_pending; }
 
 }  // namespace eternalsonata

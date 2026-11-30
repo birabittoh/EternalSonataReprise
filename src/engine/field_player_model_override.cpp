@@ -67,7 +67,7 @@ uint32_t CharacterModel(uint8_t* base, int c) {
 // A warp into Unison skips the entrance script that places the party on the
 // room graph, and without a node of the target room its exits resolve to
 // nothing. Leaving through a warp skips the script that clears the flag.
-void ApplyUnisonWarp(uint32_t encoded_area, uint8_t* base) {
+void ApplyUnisonWarp(uint32_t encoded_area, uint32_t requested_node, uint8_t* base) {
   namespace un = eternalsonata::unison;
   const bool unison = (encoded_area >> 8) == 0x554E53u;  // "UNS"
   const uint32_t room = encoded_area & 0xFF;
@@ -75,8 +75,12 @@ void ApplyUnisonWarp(uint32_t encoded_area, uint8_t* base) {
     REX_STORE_U8(un::kActive, 0);
     return;
   }
-  const uint32_t node = un::kRoomEntryNode[room];
+  const uint32_t node = requested_node ? requested_node : un::kRoomEntryNode[room];
   const uint32_t floor = node / 1000;
+  if (floor >= un::kFloorPalette.size()) {
+    REX_STORE_U8(un::kActive, 0);
+    return;
+  }
   REX_STORE_U32(un::kNode, node);
   REX_STORE_U32(un::kFloor, floor);
   if (REX_LOAD_U32(un::kDeepestFloor) < floor)
@@ -514,7 +518,7 @@ REX_HOOK_RAW(sub_820F9EC8) {
       REX_STORE_U8(0x8243CB6Au, 0x00);
       REX_STORE_U8(0x8243CB6Bu, 0x00);
       REX_STORE_U8(0x8243CB6Cu, 0x00);
-      ApplyUnisonWarp(encoded_dword, base);
+      ApplyUnisonWarp(encoded_dword, eternalsonata::GetWarpNode(), base);
       REX_STORE_U8(0x8243C368u, 1u);
     }
   }
