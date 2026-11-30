@@ -240,6 +240,7 @@ struct State {
   // Goals reached since the last auto shot; one shot is taken for the batch.
   std::vector<std::string> shot_pending;
   Clock::time_point shot_since{};
+  Clock::time_point shot_latest{};
   Clock::time_point shot_next_try{};
   Clock::time_point shot_last{};
 };
@@ -342,6 +343,7 @@ void NoteGoal(const std::string& id) {
     if (p == id) return;
   if (g->shot_pending.empty()) g->shot_since = Clock::now();
   g->shot_pending.push_back(id);
+  g->shot_latest = Clock::now();
 }
 
 std::string GoalTitle(const std::string& id) {
@@ -354,7 +356,7 @@ std::string GoalTitle(const std::string& id) {
   return s;
 }
 
-// Coalesces goals within a second into one shot. The client allows one auto shot
+// Waits a second after the latest goal, so the screen shows it, and coalesces goals into one shot. The client allows one auto shot
 // per 30 s, so a batch waits for the gap and is dropped once it is stale. g->mu held.
 void FlushGoalShot() {
   if (g->shot_pending.empty()) return;
@@ -363,7 +365,7 @@ void FlushGoalShot() {
     g->shot_pending.clear();
     return;
   }
-  if (now - g->shot_since < std::chrono::seconds(1) || now < g->shot_next_try) return;
+  if (now - g->shot_latest < std::chrono::seconds(1) || now < g->shot_next_try) return;
   if (now - g->shot_last < std::chrono::seconds(30)) {
     g->shot_next_try = g->shot_last + std::chrono::seconds(30);
     return;
