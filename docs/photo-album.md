@@ -44,7 +44,7 @@ and load of exactly the persisted fields.
 
 | Offset | Type      | Meaning |
 | ------ | --------- | ------- |
-| +12    | u32       | Handle of the 416x256 R5G6B5 surface holding the picture. Locked through `sub_8225DE58`, so only guest code can reach the pixels. |
+| +12    | u32       | Pointer to the D3D texture header of the 416x256 R5G6B5 picture; see [The picture](#the-picture). |
 | +36    | entry[3]  | Subjects, 20 bytes each. |
 | +96    | entry[3]  | Three more subjects, same shape. |
 | +156   | u32       | Flags. Bit 1 means the record holds no picture; the album draws those as a black plate with a caption (BTX id 207). |
@@ -60,6 +60,31 @@ four through raw rather than naming them wrongly.
 
 Not saved: +0..+35 and +160. Everything else round-trips, with the picture
 itself appended as 212992 bytes (416 x 256 x 2) at +148 of the save record.
+
+## The picture
+
+`sub_821C41F8` gives each record its surface through `sub_8212E450(record + 8,
+416, 256, 0x28280144)`, a CreateTexture with one level in `D3DFMT_R5G6B5`
+(tiled, 8in16). `sub_821C42D8` renders the shot into a 416x256 A8R8G8B8 target
+and resolves it into that texture through `sub_8212E720`.
+
+Record +12 is the texture header. Its fetch constant starts at +0x1C, so +0x20
+holds the base address (top 20 bits) with the format (low 6 bits, 4 =
+k_5_6_5) and endian field (bits 6..7, 1 = 8in16). That base is a guest virtual
+address: `sub_8225DE58` (LockRect) returns it unchanged without flags, and
+with flag 0x10, as the save uses, its read only alias
+`(((base >> 20) + 512) & 0x1000) + (base & 0x1FFFFFFF) - 0x40000000`.
+
+The pixels are 212992 bytes: 416x256 Xenos 2D tiled (pitch 416, thirteen
+32x32 macro tiles across, eight down), each texel a big endian u16 5:6:5. The
+save (`sub_821FA570`) and load (`sub_821FA6C0`) copy those bytes verbatim, and
+the album's thumbnails at `0x8255EDE8` (same format) are filled by a straight
+copy in `sub_821F9F38`, so all three share the layout. Decoding a photograph
+out of a real save this way gives a clean image. After a capture the bytes come
+from the host's resolve readback, so they lag the shutter by a few frames.
+
+`EternalSonataGetPhotoImage` reads the header and decodes from guest memory,
+honouring whatever tiling and endian the fetch constant states.
 
 ## Development
 

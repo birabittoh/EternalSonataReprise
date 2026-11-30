@@ -62,7 +62,7 @@ extern "C" {
 
 // Bumped whenever anything below changes meaning. Additive changes bump the
 // version; existing entry points keep their signature.
-#define ETERNALSONATA_PHOTO_ABI_VERSION 1u
+#define ETERNALSONATA_PHOTO_ABI_VERSION 2u
 
 // Event names on the mod registry bus. See the note at the top.
 #define ETERNALSONATA_PHOTO_EVENT_ADDED "eternalsonata.photo.added"
@@ -72,6 +72,11 @@ extern "C" {
 // the record array, the display-order table, the per-slot texture handles and
 // the album screen's own widget arrays are all twelve entries wide.
 #define ETERNALSONATA_PHOTO_CAPACITY 12
+
+// The picture's size in pixels. EternalSonataGetPhotoImage writes exactly
+// this many, four bytes each.
+#define ETERNALSONATA_PHOTO_IMAGE_WIDTH 416
+#define ETERNALSONATA_PHOTO_IMAGE_HEIGHT 256
 
 // Up to six subjects are recorded per photograph, in two groups of three. The
 // game fills the first group from what the lens was pointed at and the second
@@ -109,8 +114,7 @@ typedef struct EternalSonataPhotoSubject {
 } EternalSonataPhotoSubject;
 
 // Everything the game stores about one photograph. The image itself is not
-// here: it lives in a guest texture surface that only guest code can lock, so
-// `image_handle` is exposed instead of the pixels.
+// here; EternalSonataGetPhotoImage (ABI 2) copies its pixels out.
 typedef struct EternalSonataPhoto {
   // Position in the album's display order, 0-based. The newest photograph is
   // always 0; the game pushes new ones onto the front.
@@ -148,8 +152,8 @@ typedef struct EternalSonataPhoto {
   float development;
   int32_t is_developed;  // development == 0
 
-  // Guest handle of the 416x256 R5G6B5 surface holding the picture, or 0 when
-  // no surface is resident.
+  // Guest address of the D3D texture header of the 416x256 R5G6B5 surface
+  // holding the picture, or 0 when no surface is resident.
   uint32_t image_handle;
 
   // How many of `subjects` have a non-empty id. The filled entries are not
@@ -198,6 +202,17 @@ typedef int (*EternalSonataGetPhotosFn)(EternalSonataPhoto* out, int max);
 // fully developed, or a negative error. Shorthand for reading the field of the
 // same name.
 typedef float (*EternalSonataGetPhotoDevelopmentFn)(int index);
+
+// Copies the picture of record slot `record` (0..11) as RGBA8, 416x256,
+// top-down, into `rgba` with a row pitch of `stride` bytes (at least
+// 416 * 4). Alpha is always 255. Returns ETERNALSONATA_PHOTO_OK, or
+// ETERNALSONATA_PHOTO_ERR_NO_SUCH_PHOTO for a slot that is not in the album,
+// is blank or has no surface. ABI 2.
+//
+// The pixels are the guest's own copy, which the host fills from the GPU a few
+// frames after the shutter: read right on ETERNALSONATA_PHOTO_EVENT_ADDED, the
+// image can still be black. A photograph restored from a save is there at once.
+typedef int (*EternalSonataGetPhotoImageFn)(int record, uint8_t* rgba, int stride);
 
 // ---------------------------------------------------------------------------
 // Changing photographs

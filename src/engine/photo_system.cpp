@@ -380,6 +380,111 @@ void ReadPhoto(int record, int index, EternalSonataPhoto* out) {
 }
 
 // ---------------------------------------------------------------------------
+// The picture
+// ---------------------------------------------------------------------------
+
+// record+12 points at a D3D texture header (sub_821C41F8 creates it through
+// sub_8212E450 as D3DFMT_R5G6B5, 0x28280144: tiled, 8in16). Its fetch
+// constant starts at +0x1C; the base address in word 1 is the guest virtual
+// address the game's own LockRect (sub_8225DE58) hands back.
+constexpr uint32_t kTexFetch = 0x1Cu;
+constexpr uint32_t kImageWidth = ETERNALSONATA_PHOTO_IMAGE_WIDTH;
+constexpr uint32_t kImageHeight = ETERNALSONATA_PHOTO_IMAGE_HEIGHT;
+constexpr uint32_t kFormat565 = 4u;
+
+// Xenos 2D tiled offset of 2 byte texel (x, y); same as the renderer's
+// TiledBlockOffset, from xenia's texture_util.cc.
+uint32_t TiledOffset565(uint32_t x, uint32_t y, uint32_t pitch_macro_tiles) {
+  const uint32_t outer = ((y >> 5) * pitch_macro_tiles + (x >> 5)) << 6;
+  const uint32_t inner = (((y >> 1) & 7) << 3) | (x & 7);
+  const uint32_t oib = (outer | inner) << 1;
+  const uint32_t bank = (y >> 4) & 1;
+  const uint32_t pipe = ((x >> 3) & 3) ^ (((y >> 3) & 1) << 1);
+  return ((y & 1) << 4) | (pipe << 6) | (bank << 11) | (oib & 0xF) | (((oib >> 4) & 1) << 5) |
+         (((oib >> 5) & 7) << 8) | ((oib >> 8) << 12);
+}
+
+// The 16 bit texel at `p`, unswapped the way the fetch constant's endian field
+// says the GPU reads it.
+uint16_t LoadTexel(const uint8_t* p, uintptr_t offset, uint32_t endianness) {
+  const uint8_t* group = p - (offset & 3u);
+  uint8_t g[4] = {group[0], group[1], group[2], group[3]};
+  switch (endianness) {
+    case 1:  // 8in16
+      std::swap(g[0], g[1]);
+      std::swap(g[2], g[3]);
+      break;
+    case 2:  // 8in32
+      std::swap(g[0], g[3]);
+      std::swap(g[1], g[2]);
+      break;
+    case 3:  // 16in32
+      std::swap(g[0], g[2]);
+      std::swap(g[1], g[3]);
+      break;
+    default:
+      break;
+  }
+  const uint32_t at = static_cast<uint32_t>(offset & 3u);
+  return static_cast<uint16_t>(g[at] | (g[at + 1] << 8));
+}
+
+int ReadPhotoImage(int record, uint8_t* rgba, size_t stride) {
+  const uint32_t base = RecordAddr(record);
+  if (IndexOfRecord(record) < 0 || (ReadGuest<uint32_t>(base + kRecFlags) & kFlagBlank)) {
+    return ETERNALSONATA_PHOTO_ERR_NO_SUCH_PHOTO;
+  }
+  const uint32_t texture = ReadGuest<uint32_t>(base + kRecImageHandle);
+  if (texture == 0 || texture == 0xFFFFFFFFu || !Readable(texture, kTexFetch + 24u)) {
+    return ETERNALSONATA_PHOTO_ERR_NO_SUCH_PHOTO;
+  }
+  const uint32_t w0 = ReadGuest<uint32_t>(texture + kTexFetch);
+  const uint32_t w1 = ReadGuest<uint32_t>(texture + kTexFetch + 4u);
+  const uint32_t w2 = ReadGuest<uint32_t>(texture + kTexFetch + 8u);
+  const uint32_t width = (w2 & 0x1FFFu) + 1u;
+  const uint32_t height = ((w2 >> 13) & 0x1FFFu) + 1u;
+  if ((w1 & 0x3Fu) != kFormat565 || width != kImageWidth || height != kImageHeight) {
+    return ETERNALSONATA_PHOTO_ERR_NO_SUCH_PHOTO;
+  }
+  const bool tiled = (w0 >> 31) != 0;
+  const uint32_t pitch = std::max(((w0 >> 22) & 0x1FFu) << 5, width);
+  const uint32_t endianness = (w1 >> 6) & 3u;
+  const uint32_t rows = tiled ? (height + 31u) & ~31u : height;
+  const uint32_t bytes = pitch * rows * 2u;
+
+  // The base as written (what LockRect without flags returns), else the
+  // read only alias sub_822628D8 builds for flag 0x10.
+  uint32_t pixels = w1 & 0xFFFFF000u;
+  if (pixels == 0) {
+    return ETERNALSONATA_PHOTO_ERR_NO_SUCH_PHOTO;
+  }
+  if (!Readable(pixels, bytes)) {
+    pixels = (((pixels >> 20) + 512u) & 0x1000u) + (pixels & 0x1FFFFFFFu) - 0x40000000u;
+    if (!Readable(pixels, bytes)) {
+      return ETERNALSONATA_PHOTO_ERR_UNAVAILABLE;
+    }
+  }
+  const auto* source = Mem()->TranslateVirtual<const uint8_t*>(pixels);
+  if (!source) {
+    return ETERNALSONATA_PHOTO_ERR_UNAVAILABLE;
+  }
+
+  for (uint32_t y = 0; y < kImageHeight; ++y) {
+    uint8_t* out = rgba + y * stride;
+    for (uint32_t x = 0; x < kImageWidth; ++x) {
+      const uintptr_t offset = tiled ? TiledOffset565(x, y, pitch / 32u) : (y * pitch + x) * 2u;
+      const uint16_t v = LoadTexel(source + offset, offset, endianness);
+      const uint32_t r = (v >> 11) & 0x1F, g = (v >> 5) & 0x3F, b = v & 0x1F;
+      out[x * 4 + 0] = static_cast<uint8_t>((r << 3) | (r >> 2));
+      out[x * 4 + 1] = static_cast<uint8_t>((g << 2) | (g >> 4));
+      out[x * 4 + 2] = static_cast<uint8_t>((b << 3) | (b >> 2));
+      out[x * 4 + 3] = 255;
+    }
+  }
+  return ETERNALSONATA_PHOTO_OK;
+}
+
+// ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
 
@@ -701,6 +806,20 @@ extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataGetPhotos(EternalSonataPhoto* 
     ++written;
   }
   return written;
+}
+
+extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataGetPhotoImage(int record, uint8_t* rgba,
+                                                                int stride) {
+  using namespace eternalsonata;
+  if (record < 0 || record >= ETERNALSONATA_PHOTO_CAPACITY || !rgba ||
+      stride < static_cast<int>(kImageWidth * 4u)) {
+    return ETERNALSONATA_PHOTO_ERR_INVALID_ARGUMENT;
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!AlbumReadable()) {
+    return ETERNALSONATA_PHOTO_ERR_UNAVAILABLE;
+  }
+  return ReadPhotoImage(record, rgba, static_cast<size_t>(stride));
 }
 
 extern "C" REX_MOD_PLUGIN_EXPORT float EternalSonataGetPhotoDevelopment(int index) {
