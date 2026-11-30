@@ -1,6 +1,7 @@
 #include "generated/eternalsonata_init.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include "option_strip.h"
 #include "party_shop_menu.h"
 #include "party_status_menu.h"
+#include "companion_system.h"
 #include "party_system.h"
 #include "ps3_item_tables.h"
 #include "ps3_piano_music.h"
@@ -580,6 +582,11 @@ constexpr LocalizedLabel kLabelUpdateDownload = {"update_download"};
 constexpr LocalizedLabel kLabelUpdateDownloading = {"update_downloading"};
 constexpr LocalizedLabel kLabelUpdateRestart = {"update_restart"};
 constexpr LocalizedLabel kLabelUpdatePrompt = {"update_prompt"};
+constexpr LocalizedLabel kLabelCompanion = {"companion"};
+constexpr LocalizedLabel kLabelCompanionPair = {"companion_pair"};
+constexpr LocalizedLabel kLabelCompanionPaired = {"companion_paired"};
+constexpr LocalizedLabel kLabelCompanionPrompt = {"companion_prompt"};
+constexpr LocalizedLabel kLabelCompanionUnpairPrompt = {"companion_unpair_prompt"};
 constexpr LocalizedLabel kLabelButtonGlyphs = {"button_glyphs"};
 // Which release's formula prices a photo.
 constexpr LocalizedLabel kLabelPhotoPricing = {"photo_pricing"};
@@ -1039,6 +1046,25 @@ void RefreshUpdateRow(OptionRow& row) {
     row.values[0].literal[i] = std::move(text);
   }
 }
+
+void RequestCompanionPairing();
+void RequestCompanionUnpair();
+
+// Hidden while the companion client is off. Refreshed per screen build.
+bool g_companion_visible = false;
+bool g_companion_shown_paired = false;
+size_t g_companion_row = 0;
+
+void RefreshCompanionRow(OptionRow& row) {
+  const eternalsonata::CompanionPairing pairing = eternalsonata::GetCompanionPairing();
+  g_companion_visible = pairing.available;
+  g_companion_shown_paired = pairing.paired;
+  const LocalizedLabel& value = pairing.paired ? kLabelCompanionPaired : kLabelCompanionPair;
+  for (int i = 0; i < kGuestListCount; ++i) {
+    row.values[0].literal[i] = LabelText(value, HasText(value, i) ? i : 0);
+  }
+}
+
 // 0 Quit Game, 1 Change Version: the Exit row's current value.
 int g_exit_choice = 0;
 // The question's text while the borrowed dialog is being built, else 0.
@@ -1125,6 +1151,18 @@ RowStore& Rows() {
     update.set_index = [](u8*, int) {};
     update.visible = [] { return g_update_visible; };
     g_update_row = initial.size() - 1;
+    OptionRow& companion = add(kPageSystem);
+    MakeLiteralRow(companion, kLabelCompanion, nullptr, 0);
+    companion.values.emplace_back().literal[0] = "-";
+    // Asked at the press: the row's value is only refreshed per screen build.
+    companion.action = [](u8*) {
+      eternalsonata::GetCompanionPairing().paired ? RequestCompanionUnpair()
+                                                  : RequestCompanionPairing();
+    };
+    companion.get_index = [] { return 0; };
+    companion.set_index = [](u8*, int) {};
+    companion.visible = [] { return g_companion_visible; };
+    g_companion_row = initial.size() - 1;
 
     // Page 2, below the three button rows.
     MakeBoolCvarRow(add(kPageButtons), kLabelAimInvertX, "aim_invert_x");
@@ -2892,6 +2930,7 @@ void EnsurePageRows(u8* base, int page, int lang_idx) {
   const RowStore& all = Rows();
   if (page == kPageSystem) {
     RefreshUpdateRow(Rows()[g_update_row]);
+    RefreshCompanionRow(Rows()[g_companion_row]);
   }
   st.rows = RowsOnPage(page);
   const u32 row_count = static_cast<u32>(st.rows.size());
@@ -3906,7 +3945,7 @@ constexpr int kQuitNodeGrace = 60;
 enum class QuitConfirm { kIdle, kRequested, kOpen };
 QuitConfirm g_quit_confirm = QuitConfirm::kIdle;
 // The same dialog also asks the DLC question; the root is whichever menu opened it.
-enum class ConfirmKind { kQuit, kDlc, kVersion, kUpdate };
+enum class ConfirmKind { kQuit, kDlc, kVersion, kUpdate, kCompanion, kCompanionUnpair };
 ConfirmKind g_confirm_kind = ConfirmKind::kQuit;
 ConfirmKind g_requested_kind = ConfirmKind::kQuit;
 u32 g_confirm_root = kUiRootMenu;
@@ -3926,6 +3965,274 @@ void RequestConfirm(ConfirmKind kind) {
 void RequestQuitConfirm() { RequestConfirm(ConfirmKind::kQuit); }
 void RequestVersionConfirm() { RequestConfirm(ConfirmKind::kVersion); }
 void RequestUpdateConfirm() { RequestConfirm(ConfirmKind::kUpdate); }
+void RequestCompanionUnpair() { RequestConfirm(ConfirmKind::kCompanionUnpair); }
+
+// The pairing question needs the server's code first, so the press only asks
+// for one and the menu tick opens the dialog once it is in.
+constexpr int kCompanionWaitTicks = 600;
+int g_companion_wait = 0;
+std::string g_companion_url;
+std::string g_companion_code;
+
+void RequestCompanionPairing() {
+  if (g_quit_confirm == QuitConfirm::kIdle && g_companion_wait == 0) {
+    eternalsonata::BeginCompanionPairing();
+    g_companion_wait = kCompanionWaitTicks;
+  }
+}
+
+void CompanionWaitTick(u8* base) {
+  if (g_companion_wait == 0) {
+    return;
+  }
+  const eternalsonata::CompanionPairing pairing = eternalsonata::GetCompanionPairing();
+  if (!pairing.url.empty()) {
+    g_companion_wait = 0;
+    g_companion_url = pairing.url;
+    g_companion_code = pairing.code;
+    RequestConfirm(ConfirmKind::kCompanion);
+  } else if (pairing.failed || pairing.paired || --g_companion_wait == 0) {
+    g_companion_wait = 0;
+    REXLOG_INFO("[options] companion pairing gave no code");
+    PlayMenuSfx(base, kSfxCancel);
+  }
+}
+
+// The pairing QR, above the dialog. Its texture is made the way the album makes
+// its thumbnails (sub_821F9F38): a type 6 handle on a descriptor naming a
+// tiled R5G6B5 surface, filled through LockRect. The image object is the one
+// sub_821EF0E8 makes for any image, given the handle instead of an image id.
+REX_EXTERN(__imp__sub_820F8D80);  // descriptor init
+REX_EXTERN(__imp__sub_82176398);  // handle from a descriptor
+REX_EXTERN(__imp__sub_8217BED0);  // handle to object; +4 is the D3D texture
+REX_EXTERN(__imp__sub_8225DE58);  // LockRect
+REX_EXTERN(__imp__sub_8225C460);  // UnlockRect
+REX_EXTERN(__imp__sub_821EF0E8);  // image object
+REX_EXTERN(__imp__sub_821ECC98);  // removes a screen object; kind 2 is an image
+REX_EXTERN(__imp__sub_82176BD0);  // frees a handle
+
+constexpr u32 kQrSide = 256;
+constexpr u32 kQrFormat = 0x28280144;  // D3DFMT_R5G6B5, tiled
+constexpr u32 kQrScratchBytes = 0x200;
+// In the scratch block: the descriptor, LockRect's output and rect, the scale.
+constexpr u32 kQrDesc = 0;
+constexpr u32 kQrLocked = 0x100;
+constexpr u32 kQrRect = 0x110;
+constexpr u32 kQrScale = 0x120;
+// Descriptor fields sub_821F9F38 sets after sub_820F8D80.
+constexpr u32 kDescFlags = 0x04;
+constexpr u32 kDescWidth = 0x50;
+constexpr u32 kDescHeight = 0x54;
+constexpr u32 kDescFormat = 0x58;
+constexpr u32 kDescWidthF = 0x64;
+constexpr u32 kDescHeightF = 0x68;
+// The layer byte the dialog is built under (sub_82206028).
+constexpr u32 kUiBuildLayer = 0xB12;
+constexpr u8 kDialogLayer = 10;
+// Centred above the dialog's frame, which is drawn from about y 322 for a two
+// line question; any lower and the QR shows through the frame's inner edge.
+constexpr double kQrX = 640.0 - kQrSide / 2.0;
+constexpr double kQrY = 322.0 - kQrSide - 10.0;
+// sub_821EF0E8's stack arguments: the slot (0xFF for the next free one) and
+// whether r4 is an image id to translate rather than a handle.
+constexpr u32 kArgSlot = 0x57;
+constexpr u32 kArgTranslate = 0x5F;
+
+u32 g_qr_scratch = 0;
+u32 g_qr_texture = 0xFFFFFFFFu;
+u32 g_qr_image = 0xFFFFFFFFu;
+
+// Xenos 2D tiled offset of 2 byte texel (x, y), as in photo_system.cpp.
+u32 TiledOffset16(u32 x, u32 y, u32 pitch_macro_tiles) {
+  const u32 outer = ((y >> 5) * pitch_macro_tiles + (x >> 5)) << 6;
+  const u32 inner = (((y >> 1) & 7) << 3) | (x & 7);
+  const u32 oib = (outer | inner) << 1;
+  const u32 bank = (y >> 4) & 1;
+  const u32 pipe = ((x >> 3) & 3) ^ (((y >> 3) & 1) << 1);
+  return ((y & 1) << 4) | (pipe << 6) | (bank << 11) | (oib & 0xF) | (((oib >> 4) & 1) << 5) |
+         (((oib >> 5) & 7) << 8) | ((oib >> 8) << 12);
+}
+
+u32 CallGuestRet(PPCContext& ctx, u8* base, void (*fn)(PPCContext&, u8*), u32 r3, u32 r4 = 0,
+                 u32 r5 = 0, u32 r6 = 0, u32 r7 = 0) {
+  PPCContext call = ctx;
+  call.r3.u64 = r3;
+  call.r4.u64 = r4;
+  call.r5.u64 = r5;
+  call.r6.u64 = r6;
+  call.r7.u64 = r7;
+  fn(call, base);
+  return call.r3.u32;
+}
+
+// Black modules on white with a four module quiet zone; 0xFFFF and 0 read the
+// same in either byte order.
+bool FillQr(PPCContext& ctx, u8* base, u32 texture, const std::string& text) {
+  int side = 0;
+  const std::vector<uint8_t> modules = eternalsonata::CompanionQrModules(text, &side);
+  const u32 cells = static_cast<u32>(side) + 8;
+  if (modules.empty() || cells > kQrSide) {
+    REXLOG_WARN("[options] companion QR: {} modules do not fit", side);
+    return false;
+  }
+  const u32 cell = kQrSide / cells;
+  const u32 margin = (kQrSide - cell * cells) / 2 + 4 * cell;
+  // Heap addresses, below the image GuestPtr accepts.
+  auto valid = [](u32 v) { return v != 0 && v != 0xFFFFFFFFu; };
+  const u32 object = CallGuestRet(ctx, base, __imp__sub_8217BED0, kTextRegistry, texture);
+  const u32 d3d = valid(object) ? REX_LOAD_U32(object + 4) : 0;
+  if (!valid(d3d)) {
+    REXLOG_WARN("[options] companion QR: handle {:#x} object {:#x} has no texture", texture,
+                object);
+    return false;
+  }
+  const u32 rect = g_qr_scratch + kQrRect;
+  REX_STORE_U32(rect, 0);
+  REX_STORE_U32(rect + 4, 0);
+  REX_STORE_U32(rect + 8, kQrSide);
+  REX_STORE_U32(rect + 12, kQrSide);
+  const u32 locked = g_qr_scratch + kQrLocked;
+  REX_STORE_U32(locked + 4, 0);
+  CallGuestRet(ctx, base, __imp__sub_8225DE58, d3d, 0, locked, rect, 0);
+  const u32 bits = REX_LOAD_U32(locked + 4);
+  if (!bits) {
+    REXLOG_WARN("[options] companion QR: texture {:#x} did not lock", d3d);
+    return false;
+  }
+  const u32 size = static_cast<u32>(side);
+  for (u32 y = 0; y < kQrSide; ++y) {
+    for (u32 x = 0; x < kQrSide; ++x) {
+      bool dark = false;
+      if (x >= margin && y >= margin) {
+        const u32 mx = (x - margin) / cell;
+        const u32 my = (y - margin) / cell;
+        dark = mx < size && my < size && modules[my * size + mx];
+      }
+      REX_STORE_U16(bits + TiledOffset16(x, y, kQrSide / 32), dark ? 0 : 0xFFFF);
+    }
+  }
+  CallGuestRet(ctx, base, __imp__sub_8225C460, d3d, 0);
+  return true;
+}
+
+std::string ReadGuestText(u8* base, u32 at, u32 max) {
+  std::string out;
+  for (u32 i = 0; i < max; ++i) {
+    const char c = static_cast<char>(REX_LOAD_U8(at + i));
+    if (!c) {
+      break;
+    }
+    out.push_back(c);
+  }
+  return out;
+}
+
+// The row's value text object copied its string when the page was built, so a
+// pairing change while the page is open rewrites that copy, found by content.
+void RedrawCompanionValue(u8* base) {
+  if (g_companion_row >= g_value_addr.size() || g_value_addr[g_companion_row].empty() ||
+      !g_value_addr[g_companion_row][0]) {
+    return;
+  }
+  const u32 source = g_value_addr[g_companion_row][0];
+  const std::string before = ReadGuestText(base, source, 64);
+  OptionRow& row = Rows()[g_companion_row];
+  RefreshCompanionRow(row);
+  const std::string after = ValueText(row.values[0], DrawLanguage());
+  if (before.empty() || after == before || after.size() >= 64) {
+    return;
+  }
+  WriteGuestString(base, source, after.c_str());
+  u32 node = REX_LOAD_U32(kTextNodeHead);
+  for (u32 n = 0; node && node != 0xFFFFFFFFu && n < kTextNodeWalkMax; ++n) {
+    const u32 buf = node + kTextNodeBuffer;
+    if (ReadGuestText(base, buf, 64) == before) {
+      WriteGuestString(base, buf, after.c_str());
+      const u32 width = (REX_LOAD_U16(node + kTextNodeHeight) - 1u) *
+                        static_cast<u32>(after.size()) / 2u;
+      if (width > REX_LOAD_U16(node + kTextNodeWidth)) {
+        REX_STORE_U16(node + kTextNodeWidth, static_cast<u16>(width));
+      }
+      // The flags SetReadoutText resets to have the node laid out again.
+      REX_STORE_U8(node + 518, 0);
+      REX_STORE_U8(node + 840, 0);
+      REX_STORE_U8(node + 841, 0);
+      REX_STORE_U32(node + 4, 1);
+      REX_STORE_U8(node + 854, 0);
+      REX_STORE_U8(node + 925, 1);
+      return;
+    }
+    node = REX_LOAD_U32(node + kTextNodeNext);
+  }
+}
+
+void HideCompanionQr(PPCContext& ctx, u8* base) {
+  if (g_qr_image != 0xFFFFFFFFu) {
+    PPCContext call = ctx;
+    call.r3.u64 = REX_LOAD_U32(g_confirm_root);
+    call.r4.u64 = 2;
+    call.r5.u64 = g_qr_image;
+    call.r6.s64 = -1;
+    __imp__sub_821ECC98(call, base);
+    g_qr_image = 0xFFFFFFFFu;
+  }
+  if (g_qr_texture != 0xFFFFFFFFu) {
+    CallGuestRet(ctx, base, __imp__sub_82176BD0, kTextRegistry, g_qr_texture);
+    g_qr_texture = 0xFFFFFFFFu;
+  }
+}
+
+void ShowCompanionQr(PPCContext& ctx, u8* base, const std::string& url) {
+  HideCompanionQr(ctx, base);
+  auto* mem = rex::system::kernel_memory();
+  if (!g_qr_scratch && mem) {
+    g_qr_scratch = mem->SystemHeapAlloc(kQrScratchBytes, 0x20);
+  }
+  if (!g_qr_scratch) {
+    return;
+  }
+  const u32 desc = g_qr_scratch + kQrDesc;
+  CallGuestRet(ctx, base, __imp__sub_820F8D80, desc, 6);
+  REX_STORE_U8(desc, 6);
+  REX_STORE_U32(desc + kDescFlags, REX_LOAD_U32(desc + kDescFlags) | 0x400);
+  REX_STORE_U32(desc + kDescWidth, kQrSide);
+  REX_STORE_U32(desc + kDescHeight, kQrSide);
+  REX_STORE_U32(desc + kDescFormat, kQrFormat);
+  REX_STORE_U32(desc + kDescWidthF, std::bit_cast<u32>(static_cast<float>(kQrSide)));
+  REX_STORE_U32(desc + kDescHeightF, std::bit_cast<u32>(static_cast<float>(kQrSide)));
+  g_qr_texture = CallGuestRet(ctx, base, __imp__sub_82176398, kTextRegistry, 0, desc);
+  if (g_qr_texture == 0xFFFFFFFFu || !FillQr(ctx, base, g_qr_texture, url)) {
+    REXLOG_WARN("[options] companion QR: texture not made");
+    HideCompanionQr(ctx, base);
+    return;
+  }
+
+  const u32 ui = REX_LOAD_U32(g_confirm_root);
+  const u32 scale = g_qr_scratch + kQrScale;
+  REX_STORE_U32(scale, std::bit_cast<u32>(1.0f));
+  REX_STORE_U32(scale + 4, std::bit_cast<u32>(1.0f));
+  PPCContext call = ctx;
+  call.r1.u64 = ctx.r1.u32 - 0x100u;
+  REX_STORE_U32(call.r1.u32, ctx.r1.u32);
+  REX_STORE_U8(call.r1.u32 + kArgSlot, 0xFF);
+  REX_STORE_U8(call.r1.u32 + kArgTranslate, 0);
+  call.r3.u64 = ui;
+  call.r4.u64 = g_qr_texture;
+  call.f1.f64 = kQrX;
+  call.f2.f64 = kQrY;
+  call.r7.u64 = scale;
+  call.r8.s64 = -1;
+  call.r9.u64 = 0;
+  call.r10.u64 = 1;
+  const u8 layer = REX_LOAD_U8(ui + kUiBuildLayer);
+  REX_STORE_U8(ui + kUiBuildLayer, kDialogLayer);
+  __imp__sub_821EF0E8(call, base);
+  REX_STORE_U8(ui + kUiBuildLayer, layer);
+  g_qr_image = call.r3.u32;
+  if (g_qr_image == 0xFFFFFFFFu) {
+    REXLOG_WARN("[options] companion QR: no image object");
+  }
+}
 
 // Our question followed by the stock string's own Yes/No tail, so the choices
 // stay in the game's words in every language.
@@ -3949,11 +4256,17 @@ u32 WriteQuitPrompt(u8* base, u32 stock) {
     tail = "\\n<l5><a1>Yes\\n<a2>No<Q1>";
   }
   const int lang = DrawLanguage();
-  const LocalizedLabel& label = g_confirm_kind == ConfirmKind::kDlc       ? kLabelDlcPrompt
-                                : g_confirm_kind == ConfirmKind::kVersion ? kLabelVersionPrompt
-                                : g_confirm_kind == ConfirmKind::kUpdate  ? kLabelUpdatePrompt
-                                                                          : kLabelQuitPrompt;
+  const LocalizedLabel& label =
+      g_confirm_kind == ConfirmKind::kDlc               ? kLabelDlcPrompt
+      : g_confirm_kind == ConfirmKind::kVersion         ? kLabelVersionPrompt
+      : g_confirm_kind == ConfirmKind::kUpdate          ? kLabelUpdatePrompt
+      : g_confirm_kind == ConfirmKind::kCompanion       ? kLabelCompanionPrompt
+      : g_confirm_kind == ConfirmKind::kCompanionUnpair ? kLabelCompanionUnpairPrompt
+                                                        : kLabelQuitPrompt;
   std::string text = LabelText(label, HasText(label, lang) ? lang : 0);
+  if (const size_t at = text.find("{code}"); at != std::string::npos) {
+    text.replace(at, 6, g_companion_code);
+  }
   text += tail;
   text.resize(std::min<size_t>(text.size(), kQuitPromptBytes - 1));
   WriteGuestString(base, g_quit_prompt, text.c_str());
@@ -4014,6 +4327,9 @@ void OpenQuitConfirm(PPCContext& ctx, u8* base, u32 menu, ConfirmKind kind, u32 
     return;
   }
   CallAlbumRoutine(ctx, base, __imp__sub_821F65C8, 0);
+  if (kind == ConfirmKind::kCompanion) {
+    ShowCompanionQr(ctx, base, g_companion_url);
+  }
   REX_STORE_U8(menu + kMenuInputEnabled, 0);
   REX_STORE_U32(menu + kMenuInputHold, 0xFFFFFFFFu);
   g_quit_ticks = 0;
@@ -4033,6 +4349,12 @@ bool ConfirmPoll(PPCContext& ctx, u8* base, u32 menu);
 // Runs once per menu tick. True while the dialog owns the input.
 bool QuitConfirmTick(PPCContext& ctx, u8* base, int page) {
   const u32 menu = REX_LOAD_U32(kMenuObject);
+  CompanionWaitTick(base);
+  // Pairing finishes on the phone, so the row can go stale with no press here.
+  if (page == kPageSystem && g_companion_visible &&
+      eternalsonata::GetCompanionPairing().paired != g_companion_shown_paired) {
+    RedrawCompanionValue(base);
+  }
   if (g_quit_confirm == QuitConfirm::kRequested) {
     g_quit_confirm = QuitConfirm::kIdle;
     if (page >= 0 && GuestPtr(menu)) {
@@ -4052,6 +4374,7 @@ bool ConfirmPoll(PPCContext& ctx, u8* base, u32 menu) {
   if (answer == 0 || (answer < 0 && g_quit_ticks < kQuitNodeGrace)) {
     return true;
   }
+  HideCompanionQr(ctx, base);
   CallAlbumRoutine(ctx, base, __imp__sub_822062D0);
   CallAlbumRoutine(ctx, base, __imp__sub_821F65C8, 1);
   g_quit_confirm = QuitConfirm::kIdle;
@@ -4080,6 +4403,17 @@ bool ConfirmPoll(PPCContext& ctx, u8* base, u32 menu) {
   } else if (answer == 1 && g_confirm_kind == ConfirmKind::kUpdate) {
     REXLOG_INFO("[options] update restart confirmed");
     eternalsonata::ApplyUpdateAndRestart();
+  } else if (answer == 1 && g_confirm_kind == ConfirmKind::kCompanion) {
+    eternalsonata::OpenCompanionLink(g_companion_url);
+    RedrawCompanionValue(base);
+  } else if (answer == 1 && g_confirm_kind == ConfirmKind::kCompanionUnpair) {
+    REXLOG_INFO("[options] companion unpaired");
+    eternalsonata::UnpairCompanion();
+    RedrawCompanionValue(base);
+  } else if (g_confirm_kind == ConfirmKind::kCompanion ||
+             g_confirm_kind == ConfirmKind::kCompanionUnpair) {
+    PlayMenuSfx(base, kSfxCancel);
+    RedrawCompanionValue(base);
   } else if (answer == 1) {
     REXLOG_INFO("[options] quit confirmed");
     eternalsonata::QuitNow();

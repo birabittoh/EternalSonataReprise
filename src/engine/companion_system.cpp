@@ -37,6 +37,7 @@
 #include <rex/system/mod_state.h>
 #include <rcomp/rcomp.h>
 #include <rcomp/rexglue.h>
+#include <SDL3/SDL_misc.h>
 
 #include "area_names.generated.h"
 #include "companion_seed.h"
@@ -1379,6 +1380,44 @@ void NotifyCompanionSaveLoaded() { g_save_loaded = true; }
 
 void ToggleCompanionDialog() {
   if (g && g->companion) g->companion->ToggleDialog();
+}
+
+CompanionPairing GetCompanionPairing() {
+  CompanionPairing out;
+  rcomp_pair_info pi{};
+  if (!g || !g->companion || rcomp_pair_get(&pi) != RCOMP_OK) return out;
+  out.available = true;
+  out.paired = pi.state == RCOMP_PAIR_PAIRED;
+  out.failed = pi.state == RCOMP_PAIR_EXPIRED || pi.state == RCOMP_PAIR_ERROR;
+  if (pi.state == RCOMP_PAIR_PENDING && pi.code[0] && pi.url[0]) {
+    out.url = pi.url;
+    out.code = pi.code;
+  }
+  return out;
+}
+
+void BeginCompanionPairing() {
+  if (g && g->companion) rcomp_pair_begin();
+}
+
+void UnpairCompanion() {
+  if (g && g->companion) rcomp_unpair();
+}
+
+void OpenCompanionLink(const std::string& url) {
+  if (!url.empty()) SDL_OpenURL(url.c_str());
+}
+
+std::vector<uint8_t> CompanionQrModules(const std::string& text, int* size) {
+  constexpr int kMaxSide = 177;
+  std::vector<uint8_t> modules(kMaxSide * kMaxSide);
+  int side = 0;
+  if (rcomp_qr_encode(text.c_str(), modules.data(), kMaxSide, &side) != RCOMP_OK || side <= 0) {
+    return {};
+  }
+  modules.resize(static_cast<size_t>(side) * side);
+  *size = side;
+  return modules;
 }
 
 }  // namespace eternalsonata

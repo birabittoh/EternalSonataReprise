@@ -5,7 +5,10 @@
 // machine until the player pairs.
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
+#include <string>
+#include <vector>
 
 namespace rex {
 class Runtime;
@@ -31,5 +34,22 @@ void NotifyCompanionSaveLoaded();
 
 // Opens or closes the pairing dialog (the F11 bind does the same).
 void ToggleCompanionDialog();
+
+// What the in-game Options row shows. Safe from the guest thread.
+struct CompanionPairing {
+  bool available = false;  // the client is running
+  bool paired = false;
+  bool failed = false;     // the last request expired or the server was unreachable
+  std::string url;         // empty until the server hands out a code
+  std::string code;
+};
+CompanionPairing GetCompanionPairing();
+// Asks the server for a code, without waiting. No-op while one is pending or
+// once paired.
+void BeginCompanionPairing();
+void UnpairCompanion();
+void OpenCompanionLink(const std::string& url);
+// `text` as QR modules, row major, 1 for dark, no quiet zone. Empty on failure.
+std::vector<uint8_t> CompanionQrModules(const std::string& text, int* size);
 
 }  // namespace eternalsonata

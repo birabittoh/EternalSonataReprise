@@ -20,6 +20,13 @@ link.
    link is never shown.
 3. The dialog then shows the paired account, the server state and the last sync.
 
+In game, the Companion App row on the last fixed Options page does the same
+with the game's own Yes/No dialog: it asks the server for a code, shows the QR
+above the dialog and the code in its text, and Yes opens the link in the
+browser. Once paired, the row offers to unpair instead. The QR is a 256x256
+R5G6B5 texture made and filled the way the album makes its thumbnails
+(`ShowCompanionQr` in `eternalsonata_options.cpp`).
+
 ## Binds
 
 | Action | Keyboard | Gamepad |
