@@ -667,7 +667,9 @@ void UpdateFlags() {
   // Every score piece session reward flag, on 360 and PS3 alike; no chest uses this range.
   constexpr int kRewardFirst = 1733;
   constexpr int kRewardLast = 1809;
-  if (EternalSonataAreFlagsAvailable() != 1) return;
+  // The bank is readable but blank on the title screen; reporting it would make the loaded
+  // save's flags look newly set. Menu changes go out once play resumes.
+  if (g->playing != 1 || EternalSonataAreFlagsAvailable() != 1) return;
   uint8_t bits[kBytes] = {};
   if (EternalSonataCopyFlags(bits, kFirstByte, kBankBytes) != ETERNALSONATA_FLAG_OK) return;
   const bool adopt = g->rewards_seen.empty();
@@ -693,7 +695,9 @@ void UpdateFlags() {
 void UpdateInventory() {
   constexpr int kMaxItems = 512;
   constexpr int kSlots = 4;
-  if (EternalSonataAreFlagsAvailable() != 1 || EternalSonataIsItemSystemAvailable() != 1 ||
+  // The title screen holds a stub inventory; it would become the baseline that makes the
+  // loaded save's gear look new.
+  if (g->playing != 1 || EternalSonataAreFlagsAvailable() != 1 || EternalSonataIsItemSystemAvailable() != 1 ||
       EternalSonataIsEquipmentSystemAvailable() != 1)
     return;
   static EternalSonataItem owned[kMaxItems];
