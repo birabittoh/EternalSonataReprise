@@ -864,13 +864,26 @@ void UpdatePlaying(int play_time) {
 // never reads guest memory. g->mu held.
 void UpdatePartySnapshot(bool party_ok) {
   if (!party_ok) return;
+  // The stats API reads the save side HP, which a battle only writes back at its end.
+  std::map<int, std::pair<int32_t, int32_t>> in_battle;
+  EternalSonataBattleState bs{};
+  if (EternalSonataGetBattleState(&bs) >= 0 && bs.active == 1) {
+    for (int slot = 0; slot < bs.party_count; ++slot) {
+      EternalSonataBattleUnit unit{};
+      if (EternalSonataGetBattlePartyUnit(slot, &unit) >= 0) in_battle[unit.character] = {unit.hp, unit.hp_max};
+    }
+  }
   std::ostringstream o;
   o << "{\"members\":[";
   bool first = true;
   for (int c = 1; c <= CharCount(); ++c) {
     EternalSonataCharacterStats st{};
     if (EternalSonataIsCharacterInParty(c) != 1 || EternalSonataGetCharacterStats(c, &st) < 0) continue;
-    o << (first ? "" : ",") << "{\"id\":\"" << kCharIds[c - 1] << "\",\"level\":" << st.level
+    if (const auto it = in_battle.find(c); it != in_battle.end()) {
+      st.hp = it->second.first;
+      st.hp_max = it->second.second;
+    }
+    o <<(first ? "" : ",") << "{\"id\":\"" << kCharIds[c - 1] << "\",\"level\":" << st.level
       << ",\"exp\":" << st.exp << ",\"hp\":" << st.hp << ",\"hp_max\":" << st.hp_max << '}';
     first = false;
   }
