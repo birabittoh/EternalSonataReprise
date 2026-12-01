@@ -56,7 +56,9 @@ Everything is under `<user data>/companion/`:
 * `spool/`: screenshots waiting to upload (at most 4).
 * `eternalsonata_counters.json`: milestones that are latched, counted stats
   (battles won, saves made, ...), the highest progress seen for counter
-  milestones, the set of areas visited and the seconds spent in each area.
+  milestones, the set of areas visited and the seconds spent in each area, plus
+  the equipment ever held and session rewards ever collected, so only a first
+  sighting takes an automatic screenshot.
 
 Milestones are sticky: once done they stay done even if you load an older save,
 because the companion follows the player, not a save slot. Plain stats (play

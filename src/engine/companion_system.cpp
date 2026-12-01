@@ -102,6 +102,7 @@ ES_API(EternalSonataIsItemSystemAvailable);
 ES_API(EternalSonataGetOwnedItems);
 ES_API(EternalSonataIsEquipmentSystemAvailable);
 ES_API(EternalSonataGetEquippedItem);
+ES_API(EternalSonataGetEquipmentName);
 ES_API(EternalSonataGetMagicInfo);
 ES_API(EternalSonataGetMagicName);
 ES_API(EternalSonataHasLearnedMagic);
@@ -192,6 +193,9 @@ struct State {
   std::map<std::string, int64_t> maxes;
   std::map<std::string, int64_t> area_time;  // "<first|encore>/<slug>" -> seconds
   std::map<std::string, int64_t> photo_times;  // album key -> unix capture time, 0 unknown
+  // Equipment ids ever held and session reward flags ever set -> first seen (unix).
+  std::map<std::string, int64_t> gear_seen;
+  std::map<std::string, int64_t> rewards_seen;
   std::set<std::string> areas;
   bool dirty = false;
   Clock::time_point last_save{};
@@ -246,7 +250,7 @@ struct State {
   Clock::time_point next_fetch{};
   int last_ignored[3] = {0, 0, 0};
 
-  // Goals reached since the last auto shot; one shot is taken for the batch.
+  // Goals ("<kind>:<id>") reached since the last auto shot; one shot is taken for the batch.
   std::vector<std::string> shot_pending;
   Clock::time_point shot_since{};
   Clock::time_point shot_latest{};
@@ -295,6 +299,10 @@ void Save(bool force) {
   dump("area_time", g->area_time);
   o << ',';
   dump("photo_times", g->photo_times);
+  o << ',';
+  dump("gear_seen", g->gear_seen);
+  o << ',';
+  dump("rewards_seen", g->rewards_seen);
   o << ",\"areas\":[";
   bool first = true;
   for (const auto& a : g->areas) {
@@ -341,6 +349,8 @@ void Load() {
   read("maxes", g->maxes);
   read("area_time", g->area_time);
   read("photo_times", g->photo_times);
+  read("gear_seen", g->gear_seen);
+  read("rewards_seen", g->rewards_seen);
   DropRetired();
   auto it = root.obj.find("areas");
   if (it != root.obj.end() && it->second.kind == Json::kArr)
@@ -351,17 +361,26 @@ void Load() {
 // Reporting ----------------------------------------------------------------------
 
 // Shots are only for goals reached while actually playing: saves loading and the
-// title screen replay old progress and must stay silent. g->mu held.
-void NoteGoal(const std::string& id) {
+// title screen replay old progress and must stay silent. `key` is "<kind>:<id>",
+// the form the server links events by. g->mu held.
+void NoteGoal(const std::string& key) {
   if (g->playing != 1 || InLoadWindow()) return;
   for (const auto& p : g->shot_pending)
-    if (p == id) return;
+    if (p == key) return;
   if (g->shot_pending.empty()) g->shot_since = Clock::now();
-  g->shot_pending.push_back(id);
+  g->shot_pending.push_back(key);
   g->shot_latest = Clock::now();
 }
 
-std::string GoalTitle(const std::string& id) {
+std::string GoalTitle(const std::string& key) {
+  const size_t colon = key.find(':');
+  const std::string kind = key.substr(0, colon);
+  const std::string id = colon == std::string::npos ? key : key.substr(colon + 1);
+  if (kind == "equipment") {
+    const char* name = EternalSonataGetEquipmentName(std::atoi(id.c_str()));
+    return name && name[0] ? name : "New equipment";
+  }
+  if (kind == "reward") return "Session reward";
   if (id == "encore_1") return "Encore begins";
   if (id == "game_clear") return "The Curtain Falls";
   if (id == "piano_all") return "All piano pieces unlocked";
@@ -370,6 +389,18 @@ std::string GoalTitle(const std::string& id) {
   for (char& c : s)
     if (c == '_') c = ' ';
   return s;
+}
+
+// Every goal of the batch, so the server attaches the one shot to each of their events.
+std::string GoalTrigger() {
+  constexpr size_t kMax = 255;
+  std::string out;
+  for (const auto& key : g->shot_pending) {
+    if (!out.empty() && out.size() + 1 + key.size() > kMax) break;
+    if (!out.empty()) out += '|';
+    out += key;
+  }
+  return out;
 }
 
 // Waits a second after the latest goal, so the screen shows it, and coalesces goals into one shot.
@@ -390,7 +421,7 @@ void FlushGoalShot(bool now_ok = false) {
   const size_t n = g->shot_pending.size();
   if (n == 2) caption += " and " + GoalTitle(g->shot_pending[1]);
   else if (n > 2) caption += ", " + GoalTitle(g->shot_pending[1]) + " and " + std::to_string(n - 2) + " more";
-  const std::string trigger = "milestone:" + g->shot_pending[0];
+  const std::string trigger = GoalTrigger();
   const int rc = rcomp_request_screenshot(RCOMP_SHOT_AUTO, trigger.c_str(), caption.c_str());
   REXLOG_INFO("[companion] shot {} \"{}\"{}: {}", trigger, caption, g->wrap_up ? " (battle wrap-up)" : "", rc);
   if (rc == RCOMP_OK) {
@@ -410,7 +441,7 @@ bool Latch(const std::string& id, int progress = 0) {
   auto [it, added] = g->latched.emplace(id, NowUnix());
   if (added) {
     g->dirty = true;
-    NoteGoal(id);
+    NoteGoal("milestone:" + id);
   }
   rcomp_set_milestone(id.c_str(), 1, progress);
   return added;
@@ -620,14 +651,30 @@ void UpdateActors(bool field) {
 //
 // Past the bank, 2048 + n says the loaded save holds score piece n: the
 // app's session list needs what is held now, not the latched milestones.
+// First sighting of an equipment piece or a session reward. A set still empty adopts what the
+// save already holds without a shot. g->mu held.
+void SeeOnce(std::map<std::string, int64_t>& seen, bool adopt, const char* kind, const std::string& id) {
+  if (!seen.emplace(id, NowUnix()).second) return;
+  g->dirty = true;
+  if (!adopt) NoteGoal(std::string(kind) + ":" + id);
+}
+
 void UpdateFlags() {
   constexpr int kFirstByte = 64;
   constexpr int kBankBytes = 192;
   constexpr int kHeldFirst = 2048;
   constexpr int kBytes = kBankBytes + (32 + 1 + 7) / 8;
+  // Every score piece session reward flag, on 360 and PS3 alike; no chest uses this range.
+  constexpr int kRewardFirst = 1733;
+  constexpr int kRewardLast = 1809;
   if (EternalSonataAreFlagsAvailable() != 1) return;
   uint8_t bits[kBytes] = {};
   if (EternalSonataCopyFlags(bits, kFirstByte, kBankBytes) != ETERNALSONATA_FLAG_OK) return;
+  const bool adopt = g->rewards_seen.empty();
+  for (int f = kRewardFirst; f <= kRewardLast; ++f) {
+    const int bit = f - kFirstByte * 8;
+    if (bits[bit >> 3] & (1u << (bit & 7))) SeeOnce(g->rewards_seen, adopt, "reward", std::to_string(f));
+  }
   for (int n = 1; n <= 32; ++n) {
     const int r = EternalSonataIsScorePieceUnlocked(n);
     if (r < 0) return;
@@ -652,9 +699,14 @@ void UpdateInventory() {
   static EternalSonataItem owned[kMaxItems];
   const int n = EternalSonataGetOwnedItems(owned, kMaxItems);
   if (n < 0) return;
+  const bool adopt = g->gear_seen.empty();
   std::map<int, int64_t> loose;
-  for (int i = 0; i < std::min(n, kMaxItems); ++i)
-    if (owned[i].count > 0 && !owned[i].is_score_piece) loose[owned[i].id] += owned[i].count;
+  for (int i = 0; i < std::min(n, kMaxItems); ++i) {
+    if (owned[i].count <= 0 || owned[i].is_score_piece) continue;
+    loose[owned[i].id] += owned[i].count;
+    if (owned[i].category >= ETERNALSONATA_ITEM_CATEGORY_WEAPON && owned[i].category <= ETERNALSONATA_ITEM_CATEGORY_ACCESSORY)
+      SeeOnce(g->gear_seen, adopt, "equipment", std::to_string(owned[i].id));
+  }
   std::vector<std::string> names;
   names.reserve(loose.size());
   std::vector<rcomp_item> items;
@@ -672,6 +724,7 @@ void UpdateInventory() {
       const int id = EternalSonataGetEquippedItem(c, s);
       if (id < 0) return;
       slot_ids[c - 1][s] = std::to_string(id);
+      if (id > 0) SeeOnce(g->gear_seen, adopt, "equipment", slot_ids[c - 1][s]);
       slot_ptrs[c - 1][s] = slot_ids[c - 1][s].c_str();
     }
     holders[c - 1] = {kCharIds[c - 1], slot_ptrs[c - 1], kSlots};
