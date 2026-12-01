@@ -252,6 +252,9 @@ struct State {
 
   // Goals ("<kind>:<id>") reached since the last auto shot; one shot is taken for the batch.
   std::vector<std::string> shot_pending;
+  // Milestone ids of the server's catalogue; empty until one is held, which allows every goal.
+  std::set<std::string> catalogue_milestones;
+  bool catalogue_read = false;
   Clock::time_point shot_since{};
   Clock::time_point shot_latest{};
   Clock::time_point shot_next_try{};
@@ -365,6 +368,10 @@ void Load() {
 // the form the server links events by. g->mu held.
 void NoteGoal(const std::string& key) {
   if (g->playing != 1 || InLoadWindow()) return;
+  // The server drops milestones its pack does not list, so their shot would belong to nothing.
+  if (!g->catalogue_milestones.empty() && key.rfind("milestone:", 0) == 0 &&
+      !g->catalogue_milestones.count(key.substr(10)))
+    return;
   for (const auto& p : g->shot_pending)
     if (p == key) return;
   if (g->shot_pending.empty()) g->shot_since = Clock::now();
@@ -871,9 +878,36 @@ void UpdatePartySnapshot(bool party_ok) {
   g->party_json = o.str();
 }
 
+// The milestone ids of the catalogue the client holds (cached on disk, refreshed from the
+// server). g->mu held.
+void ReadCatalogueMilestones() {
+  size_t need = 0;
+  rcomp_get_catalogue_json(nullptr, 0, &need);
+  if (need == 0) return;
+  std::string json(need, '\0');
+  if (rcomp_get_catalogue_json(json.data(), json.size(), &need) != RCOMP_OK) return;
+  json.resize(std::strlen(json.c_str()));
+  Json root;
+  JsonParser p{json};
+  if (!p.Value(root) || root.kind != Json::kObj) return;
+  auto it = root.obj.find("milestones");
+  if (it == root.obj.end() || it->second.kind != Json::kArr) return;
+  std::set<std::string> ids;
+  for (const auto& m : it->second.arr) {
+    if (m.kind != Json::kObj) continue;
+    auto id = m.obj.find("id");
+    if (id != m.obj.end() && id->second.kind == Json::kStr) ids.insert(id->second.str);
+  }
+  g->catalogue_milestones = std::move(ids);
+}
+
 // Pulls the catalogue and the server state once paired and merges the state
 // into the local counters. g->mu held, once per second.
 void SyncWithServer() {
+  if (!g->catalogue_read) {
+    g->catalogue_read = true;
+    ReadCatalogueMilestones();
+  }
   if (!rcomp_is_paired()) {
     g->seed_pending = true;
     g->fetch_requested = false;
@@ -891,7 +925,8 @@ void SyncWithServer() {
   if (g_fetch_catalogue.exchange(-1) == 1) {
     char version[64] = {};
     rcomp_get_catalogue_version(version, sizeof(version));
-    REXLOG_INFO("[companion] catalogue version {}", version);
+    ReadCatalogueMilestones();
+    REXLOG_INFO("[companion] catalogue version {}, {} milestones", version, g->catalogue_milestones.size());
   }
   const int state = g_fetch_state.exchange(-1);
   if (state == 0) g->fetch_requested = false;  // retried after next_fetch
