@@ -196,6 +196,15 @@ int main() {
   fs::remove(dest / marker);
   Write(dest / ".recomplauncher-content", owner);
   before = installs;
+  {
+    // The launcher's rerun after the update: it waits for the new marker.
+    const auto d = dest.u8string();
+    assert(Command({"game", "--prepare-content",
+                    "--destination=" + std::string(d.begin(), d.end())}) == 0);
+  }
+  assert(installs == before && Text(dest / marker) == owner);
+  assert(Text(dest / ".recomplauncher-content") == owner);
+  assert(!fs::exists(dest / (marker + ".tmp")));
   assert(eternalsonata::PrepareContent({}, dest, out).empty());
   assert(installs == before);
   assert(eternalsonata::PrepareContent(source, dest, out).empty());

@@ -206,6 +206,19 @@ std::string PrepareContent(const fs::path& source_path, const fs::path& destinat
     if (source_path.empty()) {
       if (!prepared)
         return "Your copy of the game is needed to set it up again.";
+      // Content from earlier builds has only the old marker: write the one the
+      // launcher waits for, without a release, so a run with a copy still
+      // prepares it again once.
+      if (!fs::exists(destination / kOwner)) {
+        const fs::path temporary = destination / (std::string(kOwner) + ".tmp");
+        {
+          std::ofstream marker(temporary, std::ios::binary | std::ios::trunc);
+          marker << kOwnerText;
+          marker.close();
+          if (!marker) throw std::runtime_error("Could not record the prepared content.");
+        }
+        fs::rename(temporary, destination / kOwner);
+      }
       progress.Report(1, "Already set up");
       return {};
     }
