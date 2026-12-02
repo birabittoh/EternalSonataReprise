@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
@@ -88,6 +89,10 @@ std::string JsonString(const std::string& body, const char* key, size_t from = 0
 
 void StartUpdateCheck() {
   constexpr const char* kVersion = ETERNALSONATA_VERSION;
+  // RecompLauncher installs and updates the game itself.
+  const char* launcher = std::getenv("RECOMPLAUNCHER");
+  if (launcher && std::string(launcher) == "1")
+    return;
   if (g_update_check || !kVersion[0] || !REXCVAR_GET(auto_update_enabled) ||
       !rex::system::AutoUpdater::SupportsSelfUpdate())
     return;
