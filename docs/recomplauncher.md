@@ -12,8 +12,9 @@ Europe, North America and Japan use the same identification and installation
 pipeline as the game's own start screen. PS3 archives are unpacked and converted;
 Xbox 360 regional data is patched when needed. The pipeline identifies the
 executable against the supported releases before installing. A random folder
-or disc is rejected. The manifest deliberately leaves `game.check` empty: the
-launcher cannot express Xbox 360 **or** PS3 format checks in one profile.
+or disc is rejected. The manifest deliberately leaves the `game` input's `check`
+empty: the launcher cannot express Xbox 360 **or** PS3 format checks in one
+profile.
 
 Encrypted PS3 images from Redump are decrypted with built in disc keys. Any
 other encrypted image needs its matching `.dkey` or `.key` beside it, since
@@ -23,8 +24,16 @@ original dump rather than silently accepted.
 The launcher invokes:
 
 ```text
-eternalsonata.exe --prepare-content --source <disc-or-folder> --destination <install>/assets/recomplauncher
+eternalsonata.exe --prepare-content --source=<disc-or-folder> --destination=<install>/assets/recomplauncher
 ```
+
+The launcher runs it again after every new release, with or without the
+player's copy (`keeps_copy`). When the destination already holds complete
+content from the same release, or no `--source` is given and it holds complete
+content, it prints `progress 1 Already set up` and exits with 0 without
+copying anything. Only a different release, or content that is incomplete or
+from an older conversion, is prepared again; without a source that exits with
+1 so the launcher asks for the copy.
 
 On Linux/macOS the executable is `eternalsonata`. This runs before SDL or the
 graphics runtime initializes. It writes flushed `progress <0..1> <message>`
@@ -47,7 +56,8 @@ the ownership marker, is refused and left alone. A failed rollback prints the
 location of the previous files. Do not run setup while the game is using the
 prepared directory.
 
-Play passes `--game_version=<prepared-folder> --show_start_screen=false`.
+Play passes `--game_version=<prepared-folder> --show_start_screen=false
+--user_data_root=<install>/recompdata`.
 Command line cvars outrank `settings.toml` and are never saved, so this selects
 the prepared version for that session without replacing the standalone library
 selection.
@@ -63,15 +73,17 @@ texture filtering and intro logos. Windows release manifests also expose the
 Direct3D 12/Vulkan backend choice. No unsupported Xenia graphics options are
 advertised for the native renderer.
 
-User data uses Documents/eternalsonata on Windows and the SDK's data-home
-directory on Linux/macOS (`XDG_DATA_HOME/eternalsonata`, default
-`~/.local/share/eternalsonata`). `portable.txt` uses `<install>/user`.
-`scripts/recomplauncher.py` stages the appropriate paths when packaging.
-The manifest lists these user directories for backups; RecompLauncher's save
-filter excludes caches, mods, logs and other generated assets. Custom root cvars
-remain supported by the game, but require matching paths in a custom manifest.
-macOS bundles carry the manifest in `Contents/MacOS`, alongside the executable;
-installing DMGs through an external launcher depends on that launcher's support.
+Under RecompLauncher, `--user_data_root` puts settings, saves and caches in
+the launcher's data folder for the game (`{data}`, `<install>/recompdata`),
+which it backs up and keeps through updates. Without it the game keeps using
+Documents/eternalsonata on Windows and the SDK's data-home directory on
+Linux/macOS (`XDG_DATA_HOME/eternalsonata`, default
+`~/.local/share/eternalsonata`), or `<install>/user` with `portable.txt`.
+`scripts/recomplauncher.py` adds the platform-specific parts when packaging.
+RecompLauncher's save filter excludes caches. With `RECOMPLAUNCHER=1` set, the
+game never checks for, downloads or applies its own updates: the launcher
+installs every release.
+macOS bundles carry the manifest in `Contents/MacOS`, alongside the executable.
 
 ## Disc verification
 

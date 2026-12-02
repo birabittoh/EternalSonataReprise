@@ -3,48 +3,48 @@
   "format": 1,
   "name": "Eternal Sonata: Reprise",
   "repo": "birabittoh/EternalSonataReprise",
-  "game": {
-    "kind": "iso_or_folder",
-    "label": "Your Eternal Sonata Xbox 360 or PS3 disc image (.iso), or its extracted folder, from Europe, North America or Japan.",
-    "dumps": [
-      { "name": "Xbox 360 Europe", "size": 7835492352, "crc32": "2cec7d69" },
-      { "name": "Xbox 360 North America", "size": 7835492352, "crc32": "59e012cd" },
-      { "name": "Xbox 360 Japan", "size": 7835492352, "crc32": "6f0ebc6f" },
-      { "name": "PS3 Europe (Redump encrypted image)", "size": 11110907904, "crc32": "aa3753a7" },
-      { "name": "PS3 North America (Redump encrypted image)", "size": 11108483072, "crc32": "3ade94a2" },
-      { "name": "PS3 Japan (Redump encrypted image)", "size": 10885267456, "crc32": "fe205b52" }
-    ]
-  },
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your Eternal Sonata Xbox 360 or PS3 disc image (.iso), or its extracted folder, from Europe, North America or Japan.",
+      "formats": [{ "type": "file" }, { "type": "folder" }],
+      "dumps": [
+        { "name": "Xbox 360 Europe", "size": 7835492352, "crc32": "2cec7d69" },
+        { "name": "Xbox 360 North America", "size": 7835492352, "crc32": "59e012cd" },
+        { "name": "Xbox 360 Japan", "size": 7835492352, "crc32": "6f0ebc6f" },
+        { "name": "PS3 Europe (Redump encrypted image)", "size": 11110907904, "crc32": "aa3753a7" },
+        { "name": "PS3 North America (Redump encrypted image)", "size": 11108483072, "crc32": "3ade94a2" },
+        { "name": "PS3 Japan (Redump encrypted image)", "size": 10885267456, "crc32": "fe205b52" }
+      ]
+    }
+  ],
   "start": {
-    "program": ["eternalsonata.exe", "eternalsonata"],
-    "args": ["--game_version={install}/assets/recomplauncher", "--show_start_screen=false"]
+    "program": ["eternalsonata.exe", "eternalsonata", "EternalSonata.app", "EternalSonata.app/Contents/MacOS/eternalsonata"],
+    "args": ["--game_version={install}/assets/recomplauncher", "--show_start_screen=false", "--user_data_root={data}"]
   },
   "prepare": {
-    "program": ["eternalsonata.exe", "eternalsonata"],
-    "args": ["--prepare-content", "--source", "{game}", "--destination", "{install}/assets/recomplauncher"],
+    "program": ["eternalsonata.exe", "eternalsonata", "EternalSonata.app", "EternalSonata.app/Contents/MacOS/eternalsonata"],
+    "args": ["--prepare-content", "--source={input:game}", "--destination={install}/assets/recomplauncher"],
     "label": "Preparing Eternal Sonata game files",
-    "timeout": 3600
+    "done": ["{install}/assets/recomplauncher/.eternalsonata-content"],
+    "keeps_copy": true
   },
   "config": [
     {
       "id": "main",
       "format": "toml",
       "file": [
-        { "path": "{install}/user/settings.toml", "if": "{install}/portable.txt" },
-        { "path": "{documents}/eternalsonata/settings.toml" }
+        { "path": "{data}/settings.toml" }
       ]
     }
   ],
   "folders": {
-    "saves": [
-      { "path": "{install}/user", "if": "{install}/portable.txt" },
-      { "path": "{documents}/eternalsonata" }
-    ],
+    "game": [ { "path": "{install}/assets/recomplauncher" } ],
+    "saves": [ { "path": "{data}" } ],
     "logs": [ { "path": "{install}/logs" } ]
   },
   "saves": [
-    "{install}/user",
-    "{documents}/eternalsonata"
+    "{data}"
   ],
   "exit_codes": {
     "1": "The game could not start. Check its logs and prepare your copy again if needed.",
