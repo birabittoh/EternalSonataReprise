@@ -754,6 +754,8 @@ void UpdateAlbum(const EternalSonataPhoto* photos, int n) {
   const bool adopt = !g->album_adopted || g->playing != 1 || InLoadWindow();
   std::vector<std::string> keys(n);
   std::vector<rcomp_album_entry> entries(n);
+  // The pack's album page names these and turns develop into the white veil.
+  std::vector<std::array<rcomp_album_field, 3>> fields(n);
   for (int i = 0; i < n; ++i) {
     const auto& p = photos[i];
     keys[i] = "p" + std::to_string(p.record) + "_" + std::to_string(p.taken_time);
@@ -766,7 +768,8 @@ void UpdateAlbum(const EternalSonataPhoto* photos, int n) {
     // haze is already the veil's opacity.
     const double develop =
         p.is_blank ? 1.0 : std::clamp(static_cast<double>(p.development), 0.0, 1.0);
-    entries[i] = {keys[i].c_str(), p.score, p.rank, develop, g->photo_times[keys[i]]};
+    fields[i] = {{{"score", std::clamp(static_cast<double>(p.score), 0.0, 1.0)}, {"grade", static_cast<double>(p.rank)}, {"develop", develop}}};
+    entries[i] = {keys[i].c_str(), g->photo_times[keys[i]], fields[i].data(), static_cast<int>(fields[i].size())};
   }
   g->album_adopted = true;
   rcomp_set_album(entries.data(), n);
