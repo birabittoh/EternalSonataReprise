@@ -84,6 +84,8 @@ RecompLauncher's save filter excludes caches. With `RECOMPLAUNCHER=1` set, the
 game never checks for, downloads or applies its own updates: the launcher
 installs every release.
 macOS bundles carry the manifest in `Contents/MacOS`, alongside the executable.
+Releases also ship a `-macos-<arch>.zip` with the `.app` and the manifest at
+its top, which is what RecompLauncher installs; the `.dmg` is unchanged.
 
 ## Disc verification
 

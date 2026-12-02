@@ -279,8 +279,9 @@ jobs:
       # macOS gets a .app inside a .dmg rather than a tar.gz: the Vulkan
       # runtime has to be bundled (there is none on macOS by default), and a
       # disk image is what lets the user drag the app out to /Applications,
-      # which is also what frees it from App Translocation. See
-      # scripts/package-mac.py.
+      # which is also what frees it from App Translocation. A -macos-<arch>.zip
+      # of the same .app, with recomplauncher.json beside it, is what
+      # launchers install. See scripts/package-mac.py.
       - name: Package (macOS)
         if: startsWith(matrix.platform, 'mac-')
         shell: bash
