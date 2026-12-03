@@ -918,12 +918,6 @@ class CuratedSettingsDialog : public rex::ui::ImGuiDialog {
     if (!rex::system::AutoUpdater::SupportsSelfUpdate()) {
       return;
     }
-    // RecompLauncher installs and updates the game itself: no check, no
-    // download and no staged update to apply.
-    const char* launcher = std::getenv("RECOMPLAUNCHER");
-    if (launcher && std::string_view(launcher) == "1") {
-      return;
-    }
 
     if (!update_check_requested_) {
       update_check_requested_ = true;
