@@ -20,7 +20,7 @@
   ],
   "start": {
     "program": ["eternalsonata.exe", "eternalsonata", "EternalSonata.app", "EternalSonata.app/Contents/MacOS/eternalsonata"],
-    "args": ["--game_version={install}/assets/recomplauncher", "--show_start_screen=false", "--user_data_root={data}"]
+    "args": ["--game_version={install}/assets/recomplauncher", "--show_start_screen=false", "--user_data_root={data}", "--auto_update_enabled=false"]
   },
   "prepare": {
     "program": ["eternalsonata.exe", "eternalsonata", "EternalSonata.app", "EternalSonata.app/Contents/MacOS/eternalsonata"],
