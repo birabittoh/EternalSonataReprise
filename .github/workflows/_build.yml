@@ -126,6 +126,7 @@ jobs:
         with:
           variant: sccache
           key: ${{ matrix.platform }}
+          max-size: 500M
 
       # download-sdk.py authenticates its GitHub API calls with this token so
       # the 6 parallel matrix legs share the 5000/hour authenticated rate
