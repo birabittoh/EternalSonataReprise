@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define ETERNALSONATA_OVERWORLD_ABI_VERSION 1u
+#define ETERNALSONATA_OVERWORLD_ABI_VERSION 2u
 
 enum {
   ETERNALSONATA_OVERWORLD_OK = 0,
@@ -98,6 +98,7 @@ typedef struct EternalSonataFieldFacing {
 typedef int (*EternalSonataGetFieldFacingFn)(EternalSonataFieldFacing* out);
 
 // One field enemy: the wandering monster that starts a battle when touched.
+// Field enemy and NPC listing is new in ABI version 2.
 typedef struct EternalSonataFieldActor {
   float x, y, z;      // world position, same space as EternalSonataGetFieldPosition
   float yaw;          // same convention as EternalSonataFieldFacing::yaw
