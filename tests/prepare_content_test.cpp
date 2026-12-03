@@ -17,7 +17,9 @@ namespace {
 bool fail_install = false, unknown_source = false, dirty_output = false;
 std::function<void()> during_install;
 fs::path changed_destination;
-int installs = 0;
+int installs = 0, identifies = 0;
+// Empty: every call identifies another release, so each run copies again.
+std::string source_id;
 fs::path Path(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
 std::string Text(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);
@@ -43,7 +45,7 @@ bool SameFileName(std::string_view a, std::string_view b) {
 }
 SourceInfo IdentifySource(const std::string&) {
   SourceInfo info;
-  if (!unknown_source) info.id = "360-pal";
+  if (!unknown_source) info.id = source_id.empty() ? "360-pal-" + std::to_string(++identifies) : source_id;
   return info;
 }
 bool IsGameDirectory(const fs::path& p) { return fs::is_regular_file(p / "index.vmtoc"); }
@@ -65,7 +67,7 @@ std::string Install(const std::string& picked, const fs::path& dest, const Insta
   }
   Write(dest / "index.vmtoc", "ready");
   if (!changed_destination.empty())
-    fs::remove(changed_destination / ".recomplauncher-content");
+    fs::remove(changed_destination / ".eternalsonata-content");
   ready = dest;
   return fail_install ? "injected installer failure" : "";
 }
@@ -162,7 +164,7 @@ int main() {
   during_install = [&] {
     std::ostringstream inner;
     assert(!eternalsonata::PrepareContent(source, dest, inner).empty());
-    assert(fs::exists(transaction / ".recomplauncher-content"));
+    assert(fs::exists(transaction / ".eternalsonata-content"));
   };
   assert(eternalsonata::PrepareContent(source, dest, out).empty());
   during_install = nullptr;
@@ -172,6 +174,63 @@ int main() {
     assert(!eternalsonata::PrepareContent(source, base / "MY DUMP" / "child", out).empty());
   assert(!eternalsonata::PrepareContent(source, base, out).empty());
   assert(!eternalsonata::PrepareContent(base / "missing", dest, out).empty());
+
+  // Run again after a release: the same copy, or none at all, copies nothing.
+  const std::string marker = ".eternalsonata-content";
+  source_id = "360-usa";
+  assert(eternalsonata::PrepareContent(source, dest, out).empty());
+  assert(Text(dest / marker) == owner + "release 360-usa\n");
+  Write(dest / "kept.txt", "kept");
+  int before = installs;
+  std::ostringstream again;
+  assert(eternalsonata::PrepareContent(source, dest, again).empty());
+  assert(eternalsonata::PrepareContent({}, dest, again).empty());
+  assert(installs == before && Text(dest / "kept.txt") == "kept");
+  assert(again.str().find("progress 1.000 Already set up") != std::string::npos);
+  // Another release copies again.
+  source_id = "360-jp";
+  assert(eternalsonata::PrepareContent(source, dest, out).empty());
+  assert(installs == before + 1 && !fs::exists(dest / "kept.txt"));
+  // Content from earlier builds is still owned and played; with the copy, it is
+  // prepared again once, since the release it came from is not recorded.
+  fs::remove(dest / marker);
+  Write(dest / ".recomplauncher-content", owner);
+  before = installs;
+  {
+    // The launcher's rerun after the update: it waits for the new marker.
+    const auto d = dest.u8string();
+    assert(Command({"game", "--prepare-content",
+                    "--destination=" + std::string(d.begin(), d.end())}) == 0);
+  }
+  assert(installs == before && Text(dest / marker) == owner);
+  assert(Text(dest / ".recomplauncher-content") == owner);
+  assert(!fs::exists(dest / (marker + ".tmp")));
+  assert(eternalsonata::PrepareContent({}, dest, out).empty());
+  assert(installs == before);
+  assert(eternalsonata::PrepareContent(source, dest, out).empty());
+  assert(installs == before + 1 && Text(dest / marker) == owner + "release 360-jp\n");
+  // Nothing prepared, or incomplete: the copy is needed.
+  assert(!eternalsonata::PrepareContent({}, base / "absent", out).empty());
+  dirty_output = true;
+  assert(!eternalsonata::PrepareContent({}, dest, out).empty());
+  dirty_output = false;
+  // A setup killed while it had moved the content aside is undone without the copy.
+  Write(transaction / marker, owner);
+  fs::rename(dest, transaction / "old");
+  before = installs;
+  assert(eternalsonata::PrepareContent({}, dest, out).empty());
+  assert(installs == before && fs::exists(dest / "index.vmtoc") && !fs::exists(transaction));
+  {
+    const auto d = dest.u8string(), s = source.u8string();
+    const std::string destination(d.begin(), d.end()), from(s.begin(), s.end());
+    assert(Command({"game", "--prepare-content", "--destination=" + destination}) == 0);
+    assert(Command({"game", "--prepare-content", "--source=" + from,
+                    "--destination", destination}) == 0);
+    assert(installs == before);
+    assert(Command({"game", "--prepare-content", "--source=", "--destination", destination}) == 2);
+    assert(Command({"game", "--prepare-content", "--source=" + from}) == 2);
+  }
+  source_id.clear();
 
   const auto image = base / "disc.iso";
   Write(image, "fake disc");

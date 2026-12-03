@@ -1,17 +1,14 @@
-"""Stage the manifest with the SDK's platform-specific user-data paths."""
+"""Stage the manifest with the platform-specific parts."""
 import json
 from pathlib import Path
 
 
 def stage_manifest(destination, is_windows, is_macos=False):
     source = Path(__file__).resolve().parent.parent / "recomplauncher.json"
-    text = source.read_text(encoding="utf-8")
-    if not is_windows:
-        # GetUserFolder() uses XDG_DATA_HOME, falling back to ~/.local/share.
-        root = "{home}/.local/share" if is_macos else "{local}"
-        text = text.replace("{documents}/eternalsonata", root + "/eternalsonata")
-    manifest = json.loads(text)
+    # Settings and saves are in {data} on every system (--user_data_root).
+    manifest = json.loads(source.read_text(encoding="utf-8"))
     if is_macos:
+        # The SDK keeps a bundle's logs in Application Support.
         manifest["folders"]["logs"] = [
             {"path": "{home}/Library/Application Support/eternalsonata/logs"}]
     if is_windows:

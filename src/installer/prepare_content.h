@@ -12,6 +12,8 @@ namespace eternalsonata {
 int PrepareContentCommand(int argc, char** argv, std::ostream& out, std::ostream& err);
 
 // Owns only destination (and a newly created sibling transaction directory).
+// An empty source only checks content prepared earlier: it succeeds, copying
+// nothing, when the destination is complete, as it does for the same release.
 // The source is always read-only, including already extracted game folders.
 std::string PrepareContent(const std::filesystem::path& source,
                            const std::filesystem::path& destination, std::ostream& out);

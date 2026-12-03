@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Packages a built macOS binary as an .app inside a .dmg.
+"""Packages a built macOS binary as an .app inside a .dmg, and in a .zip for launchers.
 
 Run after `build.py --release`, which leaves the executable and the SDK's
 dylibs in the repo root. This only assembles.
@@ -254,10 +254,31 @@ def build_dmg(app_path, dmg_path, volume_name):
     shutil.rmtree(staging)
 
 
+def build_zip(app_path, zip_path):
+    # For launchers, which install a zip rather than a disk image:
+    # RecompLauncher wants the .app and recomplauncher.json at the top.
+    staging = os.path.join(ROOT, "pkg-zip")
+    if os.path.exists(staging):
+        shutil.rmtree(staging)
+    os.makedirs(staging)
+
+    shutil.copytree(app_path, os.path.join(staging, os.path.basename(app_path)),
+                    symlinks=True)
+    from recomplauncher import stage_manifest
+    stage_manifest(staging, is_windows=False, is_macos=True)
+
+    if os.path.exists(zip_path):
+        os.remove(zip_path)
+    # ditto keeps links, modes and the signature; without --keepParent the
+    # folder's contents are the top of the zip.
+    run(["ditto", "-c", "-k", "--sequesterRsrc", staging, zip_path])
+    shutil.rmtree(staging)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--name", required=True,
-                        help="Base name for the .dmg, without the extension")
+                        help="Base name for the .dmg (and the .zip, with -macos-), without the extension")
     parser.add_argument("--version", default="1.0.0",
                         help="CFBundleShortVersionString / CFBundleVersion")
     args = parser.parse_args()
@@ -297,11 +318,20 @@ def main():
     dmg_path = os.path.join(pkg_dir, f"{args.name}.dmg")
     build_dmg(app_path, dmg_path, DISPLAY_NAME)
     print(f"packaged {dmg_path}")
+    # "macos", not "mac": the self-updater installs the "<name>-mac-<arch>."
+    # asset, which stays the .dmg.
+    zip_path = os.path.join(pkg_dir, f"{args.name.replace('-mac-', '-macos-')}.zip")
+    build_zip(app_path, zip_path)
+    print(f"packaged {zip_path}")
 
     github_env = os.environ.get("GITHUB_ENV")
     if github_env:
         with open(github_env, "a") as fh:
-            fh.write(f"ARTIFACT_PATH={os.path.relpath(dmg_path, ROOT)}\n")
+            # Both files; upload-artifact takes one path per line.
+            fh.write("ARTIFACT_PATH<<EOF\n"
+                     f"{os.path.relpath(dmg_path, ROOT)}\n"
+                     f"{os.path.relpath(zip_path, ROOT)}\n"
+                     "EOF\n")
             fh.write(f"ARTIFACT_NAME={args.name}\n")
 
 

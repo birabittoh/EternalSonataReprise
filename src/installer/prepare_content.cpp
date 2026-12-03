@@ -28,8 +28,12 @@
 namespace eternalsonata {
 namespace {
 namespace fs = std::filesystem;
-constexpr const char* kOwner = ".recomplauncher-content";
+constexpr const char* kOwner = ".eternalsonata-content";
+// Written by earlier builds; still accepted, never written.
+constexpr const char* kLegacyOwner = ".recomplauncher-content";
 constexpr const char* kOwnerText = "EternalSonataReprise content v1\n";
+// Follows kOwnerText in the marker: the release the content came from.
+constexpr const char* kReleaseKey = "release ";
 constexpr const char* kLock = ".lock";
 
 fs::path FromUtf8(std::string_view value) {
@@ -52,9 +56,31 @@ bool Contains(const fs::path& parent, const fs::path& child) {
   return false;
 }
 
-bool Owned(const fs::path& dir) {
-  std::ifstream in(dir / kOwner, std::ios::binary);
-  return std::string(std::istreambuf_iterator<char>(in), {}) == kOwnerText;
+std::string OwnerText(const fs::path& dir) {
+  std::error_code ec;
+  std::ifstream in(dir / (fs::exists(dir / kOwner, ec) ? kOwner : kLegacyOwner),
+                   std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+bool Owned(const fs::path& dir) { return OwnerText(dir).starts_with(kOwnerText); }
+
+// The release recorded in the marker; empty for content from earlier builds.
+std::string PreparedRelease(const fs::path& dir) {
+  std::string text = OwnerText(dir);
+  if (!text.starts_with(kOwnerText)) return {};
+  text.erase(0, std::string_view(kOwnerText).size());
+  if (!text.starts_with(kReleaseKey)) return {};
+  text.erase(0, std::string_view(kReleaseKey).size());
+  return text.substr(0, text.find('\n'));
+}
+
+// Complete content this tool prepared, which the game plays as it is.
+bool Prepared(const fs::path& dir) {
+  std::error_code ec;
+  return !fs::is_symlink(fs::symlink_status(dir, ec)) && fs::is_directory(dir, ec) &&
+         Owned(dir) && IsGameDirectory(dir) && !NeedsConversion(dir) && !NeedsPatching(dir) &&
+         !IsOutdated(dir);
 }
 
 // Held by the setup that owns a transaction. The OS drops it when that process
@@ -161,8 +187,42 @@ std::string PrepareContent(const fs::path& source_path, const fs::path& destinat
   bool transaction_created = false;
   TransactionLock lock;
   try {
-    const fs::path source = fs::canonical(source_path);
     destination = fs::weakly_canonical(fs::absolute(destination_path));
+    if (destination == destination.root_path() || destination.filename().empty())
+      return "The source and destination must be separate folders.";
+    Progress progress(out);
+    // A setup that was cancelled or killed first, restoring what it moved aside.
+    {
+      fs::path leftover = destination;
+      leftover += ".preparing";
+      std::error_code ec;
+      if (fs::exists(fs::symlink_status(leftover, ec)) && RecoverTransaction(leftover, destination))
+        progress.Report(0, "Cleaned up an interrupted setup");
+    }
+    // Run again after every new release, without the player's copy once the
+    // launcher has seen it set up: content prepared earlier is kept as it is.
+    const bool prepared =
+        !fs::is_symlink(fs::symlink_status(destination_path)) && Prepared(destination);
+    if (source_path.empty()) {
+      if (!prepared)
+        return "Your copy of the game is needed to set it up again.";
+      // Content from earlier builds has only the old marker: write the one the
+      // launcher waits for, without a release, so a run with a copy still
+      // prepares it again once.
+      if (!fs::exists(destination / kOwner)) {
+        const fs::path temporary = destination / (std::string(kOwner) + ".tmp");
+        {
+          std::ofstream marker(temporary, std::ios::binary | std::ios::trunc);
+          marker << kOwnerText;
+          marker.close();
+          if (!marker) throw std::runtime_error("Could not record the prepared content.");
+        }
+        fs::rename(temporary, destination / kOwner);
+      }
+      progress.Report(1, "Already set up");
+      return {};
+    }
+    const fs::path source = fs::canonical(source_path);
     if (destination == destination.root_path() || destination.filename().empty() ||
         Contains(source, destination) || Contains(destination, source))
       return "The source and destination must be separate folders.";
@@ -172,7 +232,6 @@ std::string PrepareContent(const fs::path& source_path, const fs::path& destinat
     if (fs::exists(destination) && (!fs::is_directory(destination) || !Owned(destination)))
       return "The destination already exists and was not prepared by RecompLauncher.";
 
-    Progress progress(out);
     progress.Report(0, "Identifying your copy");
     const SourceInfo info = IdentifySource(Utf8(source));
     if (!info.error.empty())
@@ -181,12 +240,15 @@ std::string PrepareContent(const fs::path& source_path, const fs::path& destinat
       return "This copy could not be identified as a supported Eternal Sonata release.";
     if (IsOutdated(source))
       return "This folder was converted by an older version. Select the original dump again.";
+    // The same release prepared before: nothing to copy again.
+    if (prepared && PreparedRelease(destination) == info.id) {
+      progress.Report(1, "Already set up");
+      return {};
+    }
 
     fs::create_directories(destination.parent_path());
     transaction = destination;
     transaction += ".preparing";
-    if (fs::exists(fs::symlink_status(transaction)) && RecoverTransaction(transaction, destination))
-      progress.Report(0, "Cleaned up an interrupted setup");
     // Atomic reservation: a live setup or an unmarked folder is never removed.
     if (!fs::create_directory(transaction)) {
       transaction.clear();
@@ -237,7 +299,7 @@ std::string PrepareContent(const fs::path& source_path, const fs::path& destinat
       throw std::runtime_error("The prepared game files are incomplete.");
     {
       std::ofstream marker(staged / kOwner, std::ios::binary);
-      marker << kOwnerText;
+      marker << kOwnerText << kReleaseKey << info.id << '\n';
       marker.close();
       if (!marker) throw std::runtime_error("Could not record the prepared content.");
     }
@@ -279,14 +341,21 @@ int PrepareContentCommand(int argc, char** argv, std::ostream& out, std::ostream
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "--prepare-content") continue;
-    if ((arg == "--source" || arg == "--destination") && i + 1 < argc) {
-      fs::path& value = arg == "--source" ? source : destination;
-      if (!value.empty() || std::string_view(argv[i + 1]).starts_with("--")) { invalid = true; break; }
-      value = FromUtf8(argv[++i]);
+    // Also --source=<path>, which a launcher can leave out as one argument.
+    const size_t equals = arg.find('=');
+    const std::string_view name = arg.substr(0, equals);
+    if ((name == "--source" || name == "--destination") &&
+        (equals != std::string_view::npos || i + 1 < argc)) {
+      fs::path& value = name == "--source" ? source : destination;
+      const std::string_view text =
+          equals != std::string_view::npos ? arg.substr(equals + 1) : std::string_view(argv[++i]);
+      if (!value.empty() || text.empty() || text.starts_with("--")) { invalid = true; break; }
+      value = FromUtf8(text);
     } else { invalid = true; break; }
   }
-  if (invalid || source.empty() || destination.empty()) {
-    err << "Usage: --prepare-content --source <disc-or-folder> --destination <managed-folder>\n";
+  // Without --source, only content prepared earlier is checked.
+  if (invalid || destination.empty()) {
+    err << "Usage: --prepare-content [--source <disc-or-folder>] --destination <managed-folder>\n";
     return 2;
   }
   const std::string error = PrepareContent(source, destination, out);
