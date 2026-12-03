@@ -57,7 +57,7 @@ location of the previous files. Do not run setup while the game is using the
 prepared directory.
 
 Play passes `--game_version=<prepared-folder> --show_start_screen=false
---user_data_root=<install>/recompdata`.
+--user_data_root=<install>/recompdata --auto_update_enabled=false`.
 Command line cvars outrank `settings.toml` and are never saved, so this selects
 the prepared version for that session without replacing the standalone library
 selection.
@@ -80,9 +80,9 @@ Documents/eternalsonata on Windows and the SDK's data-home directory on
 Linux/macOS (`XDG_DATA_HOME/eternalsonata`, default
 `~/.local/share/eternalsonata`), or `<install>/user` with `portable.txt`.
 `scripts/recomplauncher.py` adds the platform-specific parts when packaging.
-RecompLauncher's save filter excludes caches. With `RECOMPLAUNCHER=1` set, the
-game never checks for, downloads or applies its own updates: the launcher
-installs every release.
+RecompLauncher's save filter excludes caches. The manifest passes
+`--auto_update_enabled=false`, so the game never checks for, downloads or
+applies its own updates: the launcher installs every release.
 macOS bundles carry the manifest in `Contents/MacOS`, alongside the executable.
 Releases also ship a `-macos-<arch>.zip` with the `.app` and the manifest at
 its top, which is what RecompLauncher installs; the `.dmg` is unchanged.
