@@ -11,7 +11,9 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -2030,6 +2032,97 @@ bool LoadDecodedContainer(const std::string& guest_path, std::vector<uint8_t>& o
   return assets::DecodeAsset(encoded.data(), encoded.size(), entry->size, entry->flag, out);
 }
 
+// Clips are decoded here rather than on first play: the XMA decoder runs on the
+// guest thread that kicks the context, so a whole file read and ATRAC3 decode
+// there stalled the game for every new voice line or effect sound.
+struct PcmLoader {
+  std::mutex mutex;
+  std::condition_variable wake;
+  std::deque<std::array<uint8_t, 16>> queue;
+  std::set<std::array<uint8_t, 16>> pending;
+  std::thread thread;
+};
+
+PcmLoader& pcm_loader() {
+  static PcmLoader loader;
+  return loader;
+}
+
+void PcmLoaderMain() {
+  PcmLoader& loader = pcm_loader();
+  State& s = state();
+  for (;;) {
+    std::array<uint8_t, 16> key;
+    {
+      std::unique_lock<std::mutex> lock(loader.mutex);
+      loader.wake.wait(lock, [&] { return !loader.queue.empty(); });
+      key = loader.queue.front();
+      loader.queue.pop_front();
+    }
+    AudioPatch copy;
+    {
+      std::lock_guard<std::recursive_mutex> lock(s.mutex);
+      auto found = s.tagged_audio.find(key);
+      if (found != s.tagged_audio.end() && found->second->samples.empty()) {
+        copy.host_file = found->second->host_file;
+        copy.loop_start = found->second->loop_start;
+        copy.loop_end = found->second->loop_end;
+        copy.inherit_loop_points = found->second->inherit_loop_points;
+      }
+    }
+    std::string error;
+    bool loaded = false;
+    const auto start = std::chrono::steady_clock::now();
+    if (!copy.host_file.empty())
+      loaded = EnsureAudioLoaded(copy, &error);
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    {
+      std::lock_guard<std::recursive_mutex> lock(s.mutex);
+      auto found = s.tagged_audio.find(key);
+      if (found != s.tagged_audio.end() && found->second->host_file == copy.host_file &&
+          !copy.host_file.empty()) {
+        AudioPatch& patch = *found->second;
+        if (loaded) {
+          patch.samples = std::move(copy.samples);
+          patch.frame_count = copy.frame_count;
+          patch.sample_rate = copy.sample_rate;
+          patch.channels = copy.channels;
+          patch.loop_start = copy.loop_start;
+          patch.loop_end = copy.loop_end;
+          patch.inherit_loop_points = copy.inherit_loop_points;
+        } else {
+          REXLOG_WARN("assets: {} {}", patch.host_file.string(), error);
+          s.tagged_audio.erase(found);
+        }
+      }
+    }
+    if (ms >= 20.0)
+      REXLOG_INFO("assets: PCM clip {} took {:.1f} ms to load", copy.host_file.filename().string(),
+                  ms);
+    else
+      REXLOG_DEBUG("assets: PCM clip {} took {:.1f} ms to load", copy.host_file.filename().string(),
+                   ms);
+    std::lock_guard<std::mutex> lock(loader.mutex);
+    loader.pending.erase(key);
+  }
+}
+
+void QueuePcmLoad(const std::array<uint8_t, 16>& key) {
+  PcmLoader& loader = pcm_loader();
+  {
+    std::lock_guard<std::mutex> lock(loader.mutex);
+    if (!loader.pending.insert(key).second)
+      return;
+    loader.queue.push_back(key);
+    if (!loader.thread.joinable()) {
+      loader.thread = std::thread(PcmLoaderMain);
+      loader.thread.detach();
+    }
+  }
+  loader.wake.notify_one();
+}
+
 bool SupplyReplacementPcm(void*, const uint8_t tag[16], uint64_t* cursor, int sample_rate,
                           uint32_t channels, int16_t* output, uint32_t frames, bool* finished) {
   State& s = state();
@@ -2047,17 +2140,16 @@ bool SupplyReplacementPcm(void*, const uint8_t tag[16], uint64_t* cursor, int sa
     return false;
   }
   AudioPatch& patch = *found->second;
+  // Silence, with the cursor held, until the loader has the clip.
+  if (patch.samples.empty()) {
+    QueuePcmLoad(key);
+    std::fill(output, output + size_t(frames) * channels, int16_t(0));
+    *finished = false;
+    return true;
+  }
   if (*cursor == 0)
     REXLOG_DEBUG("assets: PCM clip {} starts ({} Hz, {} ch out)", patch.host_file.filename().string(),
                  sample_rate, channels);
-  if (patch.samples.empty()) {
-    std::string error;
-    if (!EnsureAudioLoaded(patch, &error)) {
-      REXLOG_WARN("assets: {} {}", patch.host_file.string(), error);
-      s.tagged_audio.erase(found);
-      return false;
-    }
-  }
   if (!patch.frame_count || !patch.channels || !patch.sample_rate || sample_rate <= 0)
     return false;
 
