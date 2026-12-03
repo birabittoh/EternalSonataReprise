@@ -786,15 +786,25 @@ bool EnsureDownscaleResources(RenderDevice* device) {
 // Run in place over the finished world image, once the outline pass has drawn
 // into it and before the UI goes on top. Through a scratch image and a copy
 // back, so everything that already names the image keeps naming it.
+struct FxaaScratch {
+  std::unique_ptr<RenderTexture> texture;
+  RenderTextureLayout layout = RenderTextureLayout::UNKNOWN;
+  std::unique_ptr<RenderFramebuffer> framebuffer;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint64_t last_used = 0;
+};
+
+// Battle frames run FXAA on a world resolve and on the composite, which differ
+// in size; one shared scratch was rebuilt twice a frame.
+constexpr size_t kFxaaScratchSlots = 4;
+
 struct FxaaResources {
   std::unique_ptr<RenderShader> pixel_shader;
   std::unique_ptr<RenderPipelineLayout> pipeline_layout;
   std::unique_ptr<RenderPipeline> pipeline;
-  std::unique_ptr<RenderTexture> scratch;
-  RenderTextureLayout scratch_layout = RenderTextureLayout::UNKNOWN;
-  std::unique_ptr<RenderFramebuffer> framebuffer;
-  uint32_t width = 0;
-  uint32_t height = 0;
+  FxaaScratch scratch[kFxaaScratchSlots];
+  uint64_t uses = 0;
   bool initialized = false;
   bool failed = false;
 };
@@ -875,31 +885,45 @@ bool FxaaInPlace(RenderCommandList* commands, RenderTexture* image, RenderTextur
     return false;
   }
 
-  if (!g_fxaa.scratch || g_fxaa.width != width || g_fxaa.height != height) {
-    if (g_fxaa.framebuffer)
-      RetireBatch().framebuffers.push_back(std::move(g_fxaa.framebuffer));
-    if (g_fxaa.scratch)
-      RetireBatch().textures.push_back(std::move(g_fxaa.scratch));
-    g_fxaa.scratch =
+  FxaaScratch* scratch = nullptr;
+  for (FxaaScratch& slot : g_fxaa.scratch) {
+    if (slot.texture && slot.width == width && slot.height == height) {
+      scratch = &slot;
+      break;
+    }
+  }
+  if (scratch == nullptr) {
+    scratch = &g_fxaa.scratch[0];
+    for (FxaaScratch& slot : g_fxaa.scratch) {
+      if (slot.last_used < scratch->last_used)
+        scratch = &slot;
+    }
+    if (scratch->framebuffer)
+      RetireBatch().framebuffers.push_back(std::move(scratch->framebuffer));
+    if (scratch->texture)
+      RetireBatch().textures.push_back(std::move(scratch->texture));
+    scratch->width = scratch->height = 0;
+    scratch->texture =
         device->createTexture(RenderTextureDesc::ColorTarget(width, height, kColorFormat));
-    g_fxaa.scratch_layout = RenderTextureLayout::UNKNOWN;
-    if (!g_fxaa.scratch) {
+    scratch->layout = RenderTextureLayout::UNKNOWN;
+    if (!scratch->texture) {
       ++g_fxaa_failed;
       return false;
     }
-    const RenderTexture* attachment = g_fxaa.scratch.get();
+    const RenderTexture* attachment = scratch->texture.get();
     RenderFramebufferDesc fb_desc;
     fb_desc.colorAttachments = &attachment;
     fb_desc.colorAttachmentsCount = 1;
-    g_fxaa.framebuffer = device->createFramebuffer(fb_desc);
-    if (!g_fxaa.framebuffer) {
-      RetireBatch().textures.push_back(std::move(g_fxaa.scratch));
+    scratch->framebuffer = device->createFramebuffer(fb_desc);
+    if (!scratch->framebuffer) {
+      RetireBatch().textures.push_back(std::move(scratch->texture));
       ++g_fxaa_failed;
       return false;
     }
-    g_fxaa.width = width;
-    g_fxaa.height = height;
+    scratch->width = width;
+    scratch->height = height;
   }
+  scratch->last_used = ++g_fxaa.uses;
 
   if (!binding.set || binding.source != image) {
     if (binding.set)
@@ -918,11 +942,11 @@ bool FxaaInPlace(RenderCommandList* commands, RenderTexture* image, RenderTextur
 
   Transition(commands, image, layout, RenderBarrierStage::GRAPHICS,
              RenderTextureLayout::SHADER_READ);
-  Transition(commands, g_fxaa.scratch.get(), g_fxaa.scratch_layout, RenderBarrierStage::GRAPHICS,
+  Transition(commands, scratch->texture.get(), scratch->layout, RenderBarrierStage::GRAPHICS,
              RenderTextureLayout::COLOR_WRITE);
   commands->setFramebuffer(nullptr);
   g_bound_framebuffer = nullptr;
-  BindFramebuffer(commands, g_fxaa.framebuffer.get());
+  BindFramebuffer(commands, scratch->framebuffer.get());
   commands->setViewports(RenderViewport(0.0f, 0.0f, float(width), float(height)));
   commands->setScissors(RenderRect(0, 0, int32_t(width), int32_t(height)));
   FxaaConstants push;
@@ -936,10 +960,10 @@ bool FxaaInPlace(RenderCommandList* commands, RenderTexture* image, RenderTextur
   commands->setFramebuffer(nullptr);
   g_bound_framebuffer = nullptr;
 
-  Transition(commands, g_fxaa.scratch.get(), g_fxaa.scratch_layout, RenderBarrierStage::COPY,
+  Transition(commands, scratch->texture.get(), scratch->layout, RenderBarrierStage::COPY,
              RenderTextureLayout::COPY_SOURCE);
   Transition(commands, image, layout, RenderBarrierStage::COPY, RenderTextureLayout::COPY_DEST);
-  commands->copyTexture(image, g_fxaa.scratch.get());
+  commands->copyTexture(image, scratch->texture.get());
   Transition(commands, image, layout, RenderBarrierStage::GRAPHICS,
              RenderTextureLayout::SHADER_READ);
   ++g_fxaa_passes;
