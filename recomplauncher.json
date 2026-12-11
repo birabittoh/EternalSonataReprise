@@ -5,13 +5,23 @@
   "repo": "birabittoh/EternalSonataReprise",
   "inputs": [
     {
-      "id": "game",
-      "label": "Your Eternal Sonata Xbox 360 or PS3 disc image (.iso), or its extracted folder, from Europe, North America or Japan.",
+      "id": "x360",
+      "role": "game",
+      "label": "Your Eternal Sonata Xbox 360 disc image (.iso), or its extracted folder, from Europe, North America or Japan.",
       "formats": [{ "type": "file" }, { "type": "folder" }],
       "dumps": [
         { "name": "Xbox 360 Europe", "size": 7835492352, "crc32": "2cec7d69" },
         { "name": "Xbox 360 North America", "size": 7835492352, "crc32": "59e012cd" },
-        { "name": "Xbox 360 Japan", "size": 7835492352, "crc32": "6f0ebc6f" },
+        { "name": "Xbox 360 Japan", "size": 7835492352, "crc32": "6f0ebc6f" }
+      ]
+    },
+    {
+      "id": "ps3",
+      "role": "game",
+      "label": "Your Eternal Sonata PS3 disc image (.iso), or its extracted folder, from Europe, North America or Japan.",
+      "help": "A Redump image is decrypted with its built-in disc key. Any other encrypted image needs its .dkey or .key file beside it.",
+      "formats": [{ "type": "file" }, { "type": "folder" }],
+      "dumps": [
         { "name": "PS3 Europe (Redump encrypted image)", "size": 11110907904, "crc32": "aa3753a7" },
         { "name": "PS3 North America (Redump encrypted image)", "size": 11108483072, "crc32": "3ade94a2" },
         { "name": "PS3 Japan (Redump encrypted image)", "size": 10885267456, "crc32": "fe205b52" }
@@ -20,15 +30,21 @@
   ],
   "start": {
     "program": ["eternalsonata.exe", "eternalsonata", "EternalSonata.app", "EternalSonata.app/Contents/MacOS/eternalsonata"],
-    "args": ["--game_version={install}/assets/recomplauncher", "--show_start_screen=false", "--user_data_root={data}", "--auto_update_enabled=false"]
+    "args": ["--show_start_screen=false", "--user_data_root={data}", "--auto_update_enabled=false"]
   },
   "prepare": {
     "program": ["eternalsonata.exe", "eternalsonata", "EternalSonata.app", "EternalSonata.app/Contents/MacOS/eternalsonata"],
-    "args": ["--prepare-content", "--source={input:game}", "--destination={install}/assets/recomplauncher"],
+    "args": ["--prepare-content", "--per-console", "--source-360={input:x360}", "--source-ps3={input:ps3}", "--destination={install}/assets/recomplauncher"],
     "label": "Preparing Eternal Sonata game files",
-    "done": ["{install}/assets/recomplauncher/.eternalsonata-content"],
+    "done": ["{install}/assets/recomplauncher/.eternalsonata-games"],
     "keeps_copy": true
   },
+  "games": [
+    { "id": "x360", "name": "Eternal Sonata: Reprise (Xbox 360)", "inputs": ["x360"],
+      "args": ["--game_version={install}/assets/recomplauncher/360"] },
+    { "id": "ps3", "name": "Eternal Sonata: Reprise (PS3)", "console": "ps3", "inputs": ["ps3"],
+      "args": ["--game_version={install}/assets/recomplauncher/ps3"] }
+  ],
   "config": [
     {
       "id": "main",
