@@ -33,6 +33,9 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/uio.h>
+#include <unistd.h>
 #endif
 
 #include "native_renderer.h"
@@ -43,6 +46,7 @@
 #include "native_renderer_profile.h"
 
 REXCVAR_DECLARE(int32_t, native_texture_budget_mb);
+REXCVAR_DECLARE(bool, native_readable_probe);
 
 namespace eternalsonata {
 namespace {
@@ -87,6 +91,41 @@ uint32_t Log2Ceil(uint32_t value) {
 // The first texture the title binds is this case (0x0AF5C000 at the second
 // pipeline).
 //
+#ifndef _WIN32
+// rex::memory::QueryProtect reads and parses /proc/self/maps on every call,
+// about 70 us with the ~760 mappings this title runs with, and the mirror asks
+// several times per decoded texture. process_vm_readv on our own pid answers
+// the same question from the kernel: it honours each page's host protection and
+// reports a fault as an error instead of a signal. Protection is per page, so
+// one byte per page is enough.
+uint64_t ProbeReadableBytes(const uint8_t* start, uint64_t bytes) {
+  static const uint64_t page = uint64_t(sysconf(_SC_PAGESIZE));
+  static const pid_t self = getpid();
+  const uint64_t begin = uint64_t(reinterpret_cast<uintptr_t>(start));
+  const uint64_t end = begin + bytes;
+  constexpr size_t kBatch = 512;
+  uint8_t sink[kBatch];
+  iovec local = {sink, kBatch};
+  iovec remote[kBatch];
+  uint64_t cursor = begin & ~(page - 1);
+  while (cursor < end) {
+    size_t count = 0;
+    for (uint64_t at = cursor; at < end && count < kBatch; at += page, ++count)
+      remote[count] = {reinterpret_cast<void*>(uintptr_t(at)), 1};
+    local.iov_len = count;
+    // A partial transfer stops at the first iovec it cannot read, which is the
+    // first unreadable page.
+    const ssize_t read = process_vm_readv(self, &local, 1, remote, count, 0);
+    const uint64_t readable_pages = read < 0 ? 0 : uint64_t(read);
+    cursor += readable_pages * page;
+    if (readable_pages < count)
+      break;
+  }
+  const uint64_t readable_end = std::min(cursor, end);
+  return readable_end > begin ? readable_end - begin : 0;
+}
+#endif
+
 // Returns how many bytes from `start` are readable, capped at `bytes`. A count
 // rather than a flag, because a refusal one page short of the end is a
 // different bug from nothing mapped at all.
@@ -110,6 +149,8 @@ uint64_t GuestRangeReadableBytes(const uint8_t* start, uint64_t bytes) {
   }
   return cursor > end ? bytes : uint64_t(cursor - start);
 #else
+  if (REXCVAR_GET(native_readable_probe))
+    return ProbeReadableBytes(start, bytes);
   const uint8_t* cursor = start;
   const uint8_t* end = start + bytes;
   while (cursor < end) {
