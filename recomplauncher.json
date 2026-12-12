@@ -40,10 +40,10 @@
     "keeps_copy": true
   },
   "games": [
-    { "id": "x360", "name": "Eternal Sonata: Reprise (Xbox 360)", "inputs": ["x360"],
+    { "id": "x360", "name": "Eternal Sonata", "console": "x360", "inputs": ["x360"],
       "args": ["--game_version={install}/assets/recomplauncher/360"] },
-    { "id": "ps3", "name": "Eternal Sonata: Reprise (PS3)", "console": "ps3", "inputs": ["ps3"],
-      "args": ["--game_version={install}/assets/recomplauncher/ps3"] }
+    { "id": "ps3", "name": "Eternal Sonata", "console": "ps3", "inputs": ["ps3"],
+      "args": ["--game_version={install}/assets/recomplauncher/ps3"], "edition_of": "x360" }
   ],
   "config": [
     {
