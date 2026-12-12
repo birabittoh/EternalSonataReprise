@@ -5,14 +5,15 @@ RecompLauncher uses it instead of its built-in compatibility profile. This
 includes direct startup, settings, a headless preparation step, known-disc
 checksums, save locations and folder actions. Android uses its existing flow.
 
-## Two games in one release
+## One game in two editions
 
-The manifest's `games` list shows the release as two games, one for each
-version: **Eternal Sonata: Reprise (Xbox 360)** (`x360`) and **Eternal Sonata:
-Reprise (PS3)** (`ps3`, shown as a PS3 game). They are installed and updated
-together. Each asks only for its own copy (the `x360` or `ps3` input), is
-prepared into a folder of its own and plays it with its own `--game_version`.
-Saves and settings are shared, as they are without the launcher.
+The manifest's `games` list shows the release as one game, **Eternal Sonata**,
+in two editions: Xbox 360 (`x360`) and PS3 (`ps3`, which names `x360` in
+`edition_of`). RecompLauncher 0.95 Beta 2 and later ask in Easy Setup which
+edition the player owns; older launchers show the two as separate games. Each
+edition asks only for its own copy (the `x360` or `ps3` input), is prepared
+into a folder of its own and plays it with its own `--game_version`. Saves and
+settings are shared, as they are without the launcher.
 
 ## Preparing a copy
 
@@ -30,7 +31,7 @@ other encrypted image needs its matching `.dkey` or `.key` beside it, since
 headless setup never opens a key picker. A folder converted by an older version must be replaced from the
 original dump rather than silently accepted.
 
-The launcher invokes, for the game being set up:
+The launcher invokes, for the edition being set up:
 
 ```text
 eternalsonata.exe --prepare-content --per-console --source-360=<disc-or-folder> --destination=<install>/assets/recomplauncher
@@ -51,7 +52,7 @@ content, it prints `progress 1 Already set up` and exits with 0 without
 copying anything. Without a source, `--per-console` checks every version
 folder present. Only a different release, or content that is incomplete or
 from an older conversion, is prepared again; without a source that exits with
-1 so the launcher asks for the copy. Content set up before the two games, straight
+1 so the launcher asks for the copy. Content set up before the two editions, straight
 in `assets/recomplauncher`, is not either version's: the launcher asks for the
 copy once more.
 
