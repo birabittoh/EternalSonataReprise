@@ -124,6 +124,10 @@ std::array<int, kSettingCount> g_snapshot{};
 // first live frame applies the configured built-in voice, then later byte
 // changes are choices made through the game's Options row.
 bool g_voice_guest_synced = false;
+// Set for the length of one of the game's own settings resets (see the hooks at
+// the end of this file), so Tick does not take the factory default they write
+// into the Voice byte for a choice the player made.
+bool g_voice_reset_active = false;
 
 rex::memory::Memory* Mem() { return g_runtime ? g_runtime->memory() : nullptr; }
 
@@ -424,7 +428,8 @@ void Tick() {
         reload_voice = true;
       }
       g_voice_guest_synced = true;
-    } else if (configured_byte >= 0 && ReadGuestByte(kVoiceLanguage) != configured_byte) {
+    } else if (configured_byte >= 0 && !g_voice_reset_active &&
+               ReadGuestByte(kVoiceLanguage) != configured_byte) {
       guest_voice_index = VoiceLanguageIndexForGuestByte(ReadGuestByte(kVoiceLanguage));
     }
 
@@ -483,6 +488,74 @@ void NotifyGameSettingsSaveLoaded() {
 }
 
 }  // namespace eternalsonata
+
+// ---------------------------------------------------------------------------
+// The game's own settings resets
+// ---------------------------------------------------------------------------
+//
+// sub_821E5A38 (new game), sub_821E5F58 and sub_821DD4D0 (title-screen resets)
+// and sub_820FDFC0 write the whole Options block back to its factory values,
+// Voice included (1, English). Going back to the title after a game over is
+// one of them. Tick cannot tell that write from a press on the Voice row, so
+// without this it copied English into the voice_language cvar, and the save
+// loaded right after was then overridden with it: a player on Japanese voices
+// was switched to English by every game over.
+//
+// The cvar is what the player chose, so each reset puts the configured voice
+// back into the byte as soon as it returns. Tick stands down for the length of
+// the call: it runs on the command-processor thread and could otherwise see
+// the default before it is undone.
+namespace {
+
+template <typename Call>
+void AroundSettingsReset(u8* base, const char* name, Call call) {
+  {
+    std::lock_guard<std::mutex> lock(eternalsonata::g_mutex);
+    eternalsonata::g_voice_reset_active = true;
+  }
+  call();
+  bool reload = false;
+  {
+    std::lock_guard<std::mutex> lock(eternalsonata::g_mutex);
+    eternalsonata::g_voice_reset_active = false;
+    const int configured = eternalsonata::VoiceLanguageIndex();
+    const int byte = eternalsonata::VoiceLanguageGuestByte(configured);
+    if (byte >= 0 && eternalsonata::BlockReadable() &&
+        eternalsonata::ReadGuestByte(eternalsonata::kVoiceLanguage) != byte) {
+      eternalsonata::WriteGuestByte(eternalsonata::kVoiceLanguage, static_cast<uint8_t>(byte));
+      REXLOG_INFO("[settings] {} reset the voice to its default; kept configured '{}'", name,
+                  eternalsonata::VoiceLanguageCode(configured));
+      reload = true;
+    }
+  }
+  if (reload) {
+    eternalsonata::RequestVoiceBankReload();
+  }
+  (void)base;
+}
+
+}  // namespace
+
+REX_EXTERN(__imp__sub_821E5A38);
+REX_EXTERN(__imp__sub_821E5F58);
+REX_EXTERN(__imp__sub_821DD4D0);
+REX_EXTERN(__imp__sub_820FDFC0);
+
+REX_HOOK_RAW(sub_821E5A38) {
+  AroundSettingsReset(base, "sub_821E5A38", [&] { __imp__sub_821E5A38(ctx, base); });
+}
+
+REX_HOOK_RAW(sub_821E5F58) {
+  AroundSettingsReset(base, "sub_821E5F58", [&] { __imp__sub_821E5F58(ctx, base); });
+}
+
+REX_HOOK_RAW(sub_821DD4D0) {
+  AroundSettingsReset(base, "sub_821DD4D0", [&] { __imp__sub_821DD4D0(ctx, base); });
+}
+
+REX_HOOK_RAW(sub_820FDFC0) {
+  AroundSettingsReset(base, "sub_820FDFC0", [&] { __imp__sub_820FDFC0(ctx, base); });
+}
 
 // ---------------------------------------------------------------------------
 // Public C ABI (eternalsonata_settings_api.h)
