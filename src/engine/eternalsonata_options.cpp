@@ -36,6 +36,7 @@
 #include "ps3_item_tables.h"
 #include "ps3_piano_music.h"
 #include "scrapbook_menu.h"
+#include "save_system.h"
 #include "score_piece_marks.h"
 #include "settings.h"
 #include "ui_text.h"
@@ -3461,6 +3462,10 @@ REX_HOOK_RAW(sub_8223B780) {
   // stock lookup would return null and the row painter would dereference it.
   if (const u32 custom = eternalsonata::CustomItemTextOverrideFor(ctx.r3.u32, sid)) {
     ctx.r3.u32 = custom;
+    return;
+  }
+  if (const u32 loc = eternalsonata::CustomSaveLocationTextFor(ctx.r3.u32, sid)) {
+    ctx.r3.u32 = loc;
     return;
   }
   // PS3 mode reads Crescendo's and Serenade's items and magic from the PS3's

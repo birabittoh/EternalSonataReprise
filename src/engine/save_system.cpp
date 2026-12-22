@@ -40,10 +40,12 @@
 #include "generated/eternalsonata_init.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -86,6 +88,17 @@ constexpr uint32_t kPlayTimeTicksAddr = 0x82565780u;
 constexpr uint32_t kPlayTimeTicksPerSecond = 300u;
 constexpr uint32_t kPlayTimeMaxSeconds = ETERNALSONATA_PLAY_TIME_MAX_SECONDS;
 
+// Symbol 545: save location id written into the slot header by sub_82241190
+// (zeroed by the guest when kAtSavePointAddr is 0).
+constexpr uint32_t kSaveLocationAddr = 0x8243C364u;
+// Guest BTX table for save_locations (ids 0..78 on 360, 0..86 on PS3).
+constexpr uint32_t kSaveLocationsBlockAddr = 0x822F43F8u;
+// Host-reserved location ids 240..249 (one per save slot) for saves made away
+// from a save point in areas not present in the game's save_locations table.
+constexpr uint32_t kCustomLocationIdBase = 240u;
+constexpr uint32_t kCustomLocationCapacity = 128u;
+constexpr size_t kCustomLocationMaxBytes = 95u;
+
 // The game's own save-slot count; sub_82241190 and sub_822404E8 both refuse a
 // slot above 9.
 constexpr int kSlotCount = ETERNALSONATA_SAVE_SLOT_COUNT;
@@ -114,6 +127,14 @@ bool g_save_running = false;
 int g_save_slot = -1;       // slot of the save in flight, or of the last one
 int g_last_slot = -1;       // slot of the last save this run
 int g_state = ETERNALSONATA_SAVE_STATE_NONE;
+// Pending custom location label requested by a mod for the next save.
+std::string g_pending_location_name;
+// Label captured for the save currently in flight (empty if none).
+std::string g_inflight_location_name;
+// Per-slot guest string buffers for CustomSaveLocationTextFor (ids 240..249).
+std::array<uint32_t, kSlotCount> g_custom_loc_guest_addr{};
+std::array<bool, kSlotCount> g_custom_loc_loaded{};
+std::array<std::string, kSlotCount> g_custom_loc_text{};
 
 rex::memory::Memory* Mem() {
   return g_runtime ? g_runtime->memory() : nullptr;
@@ -137,6 +158,17 @@ uint32_t ReadGuestU32(uint32_t address) {
   return host ? rex::memory::load_and_swap<uint32_t>(host) : 0;
 }
 
+void WriteGuestByte(uint32_t address, uint8_t value) {
+  auto* memory = Mem();
+  if (!memory) {
+    return;
+  }
+  auto* host = memory->TranslateVirtual<uint8_t*>(address);
+  if (host) {
+    *host = value;
+  }
+}
+
 void WriteGuestU32(uint32_t address, uint32_t value) {
   auto* memory = Mem();
   if (!memory) {
@@ -146,6 +178,70 @@ void WriteGuestU32(uint32_t address, uint32_t value) {
   if (host) {
     rex::memory::store_and_swap<uint32_t>(host, value);
   }
+}
+
+void WriteGuestCString(uint32_t address, const std::string& text, uint32_t capacity) {
+  auto* memory = Mem();
+  if (!memory || !address || capacity == 0) {
+    return;
+  }
+  auto* host = memory->TranslateVirtual<uint8_t*>(address);
+  if (!host) {
+    return;
+  }
+  const size_t n = std::min<size_t>(text.size(), capacity - 1);
+  if (n > 0) {
+    std::memcpy(host, text.data(), n);
+  }
+  host[n] = 0;
+}
+
+std::string SanitizeLocationLabel(const char* raw) {
+  if (!raw) {
+    return {};
+  }
+  std::string out;
+  for (const char* p = raw; *p; ++p) {
+    if (*p == '\r') {
+      continue;
+    }
+    if (*p == '\n') {
+      if (!out.empty() && out.back() != ' ') {
+        out += ": ";
+      }
+      continue;
+    }
+    out.push_back(*p);
+  }
+  while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) {
+    out.erase(out.begin());
+  }
+  while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) {
+    out.pop_back();
+  }
+  return out;
+}
+
+std::string ReadSlotLocationFromDisk(int slot) {
+  const std::filesystem::path dir = SaveContainerDirectory(slot);
+  if (dir.empty()) {
+    return {};
+  }
+  std::ifstream in(dir / "reprise.txt");
+  if (!in) {
+    return {};
+  }
+  constexpr std::string_view kPrefix = "save.location_name = ";
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    if (line.size() >= kPrefix.size() && line.compare(0, kPrefix.size(), kPrefix) == 0) {
+      return line.substr(kPrefix.size());
+    }
+  }
+  return {};
 }
 
 bool GuestReadable(uint32_t address) {
@@ -192,8 +288,11 @@ void OnSaveStarted(int slot) {
     g_save_slot = slot;
     g_last_slot = slot;
     g_state = ETERNALSONATA_SAVE_STATE_RUNNING;
+    g_inflight_location_name.clear();
   }
-  CaptureSaveRecord();
+  // Publish before capturing the host record so a mod's save.started handler
+  // can set EternalSonataSetSaveLocation / EternalSonataSetSaveLocationName
+  // before both CaptureSaveRecord() and sub_82241190 run.
   PublishSaveEvent(ETERNALSONATA_SAVE_EVENT_STARTED, slot, 0.0);
 }
 
@@ -203,6 +302,7 @@ void OnSaveStarted(int slot) {
 // no save is in flight is not our event.
 void OnSaveFinished(bool succeeded, double reason) {
   int slot = -1;
+  std::string saved_label;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_save_running) {
@@ -211,9 +311,20 @@ void OnSaveFinished(bool succeeded, double reason) {
     g_save_running = false;
     slot = g_save_slot;
     g_state = succeeded ? ETERNALSONATA_SAVE_STATE_COMPLETED : ETERNALSONATA_SAVE_STATE_FAILED;
+    saved_label = std::move(g_inflight_location_name);
+    g_inflight_location_name.clear();
   }
   if (succeeded) {
     CommitSaveRecord(slot);
+    if (slot >= 0 && slot < kSlotCount) {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      g_custom_loc_text[static_cast<size_t>(slot)] = saved_label;
+      g_custom_loc_loaded[static_cast<size_t>(slot)] = true;
+      const uint32_t addr = g_custom_loc_guest_addr[static_cast<size_t>(slot)];
+      if (addr) {
+        WriteGuestCString(addr, saved_label, kCustomLocationCapacity);
+      }
+    }
   }
   PublishSaveEvent(
       succeeded ? ETERNALSONATA_SAVE_EVENT_COMPLETED : ETERNALSONATA_SAVE_EVENT_FAILED, slot,
@@ -439,6 +550,61 @@ bool Bound() {
 void BindSaveSystem(rex::Runtime* runtime) {
   std::lock_guard<std::mutex> lock(g_mutex);
   g_runtime = runtime;
+  g_pending_location_name.clear();
+  g_inflight_location_name.clear();
+  g_custom_loc_guest_addr.fill(0);
+  g_custom_loc_loaded.fill(false);
+  for (auto& text : g_custom_loc_text) {
+    text.clear();
+  }
+}
+
+void SaveLocationRecord(std::map<std::string, std::string>& record) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_inflight_location_name.empty()) {
+    record["save.location_name"] = g_inflight_location_name;
+  }
+}
+
+uint32_t CustomSaveLocationTextFor(uint32_t block, uint32_t sid) {
+  if (block != kSaveLocationsBlockAddr || sid < kCustomLocationIdBase ||
+      sid >= kCustomLocationIdBase + static_cast<uint32_t>(kSlotCount)) {
+    return 0;
+  }
+  const int slot = static_cast<int>(sid - kCustomLocationIdBase);
+  const size_t idx = static_cast<size_t>(slot);
+
+  bool need_load = false;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_runtime) {
+      return 0;
+    }
+    need_load = !g_custom_loc_loaded[idx];
+  }
+  std::string disk_label;
+  if (need_load) {
+    disk_label = ReadSlotLocationFromDisk(slot);
+  }
+
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto* memory = Mem();
+  if (!memory) {
+    return 0;
+  }
+  if (!g_custom_loc_loaded[idx]) {
+    g_custom_loc_text[idx] = std::move(disk_label);
+    g_custom_loc_loaded[idx] = true;
+  }
+  if (!g_custom_loc_guest_addr[idx]) {
+    const uint32_t addr = memory->SystemHeapAlloc(kCustomLocationCapacity, 0x20);
+    if (!addr) {
+      return 0;
+    }
+    g_custom_loc_guest_addr[idx] = addr;
+    WriteGuestCString(addr, g_custom_loc_text[idx], kCustomLocationCapacity);
+  }
+  return g_custom_loc_guest_addr[idx];
 }
 
 std::filesystem::path SaveContainerDirectory(int slot) {
@@ -528,9 +694,54 @@ REX_EXTERN(__imp__sub_82241190);
 REX_HOOK_RAW(sub_82241190) {
   // The original clobbers r4, so take the slot before running it.
   const u32 slot = ctx.r4.u32;
+  const bool forced_away =
+      eternalsonata::g_force_save_allowed.load(std::memory_order_relaxed) &&
+      eternalsonata::GuestReadable(eternalsonata::kAtSavePointAddr) &&
+      eternalsonata::ReadGuestByte(eternalsonata::kAtSavePointAddr) == 0 &&
+      eternalsonata::GuestReadable(eternalsonata::kSaveLocationAddr);
+  const uint32_t pre_loc =
+      forced_away ? eternalsonata::ReadGuestU32(eternalsonata::kSaveLocationAddr) : 0;
 
   eternalsonata::OnSaveStarted(static_cast<int>(slot));
+
+  // When saving away from a save point (with the gate forced), sub_82241190
+  // would zero kSaveLocationAddr because kAtSavePointAddr is 0. If a mod set a
+  // custom location label or a non-zero location id, temporarily assert
+  // kAtSavePointAddr for this call so the slot header preserves it, then
+  // restore guest memory immediately after.
+  bool restore_at_save = false;
+  bool restore_loc = false;
+  std::string pending_label;
+  {
+    std::lock_guard<std::mutex> lock(eternalsonata::g_mutex);
+    pending_label = std::move(eternalsonata::g_pending_location_name);
+    eternalsonata::g_pending_location_name.clear();
+  }
+  if (forced_away && eternalsonata::ReadGuestByte(eternalsonata::kAtSavePointAddr) == 0) {
+    if (!pending_label.empty() && slot < static_cast<u32>(eternalsonata::kSlotCount)) {
+      eternalsonata::WriteGuestU32(eternalsonata::kSaveLocationAddr,
+                                   eternalsonata::kCustomLocationIdBase + slot);
+      eternalsonata::WriteGuestByte(eternalsonata::kAtSavePointAddr, 1);
+      restore_at_save = true;
+      restore_loc = true;
+      std::lock_guard<std::mutex> lock(eternalsonata::g_mutex);
+      eternalsonata::g_inflight_location_name = std::move(pending_label);
+    } else if (eternalsonata::ReadGuestU32(eternalsonata::kSaveLocationAddr) != 0) {
+      eternalsonata::WriteGuestByte(eternalsonata::kAtSavePointAddr, 1);
+      restore_at_save = true;
+      restore_loc = true;
+    }
+  }
+
+  eternalsonata::CaptureSaveRecord();
   __imp__sub_82241190(ctx, base);
+
+  if (restore_at_save) {
+    eternalsonata::WriteGuestByte(eternalsonata::kAtSavePointAddr, 0);
+  }
+  if (restore_loc) {
+    eternalsonata::WriteGuestU32(eternalsonata::kSaveLocationAddr, pre_loc);
+  }
 
   if (!(ctx.r3.u32 & 0xFF)) {
     eternalsonata::OnSaveFinished(false,

@@ -26,6 +26,8 @@ struct SaveSlotInfo {
   // place name id, the chapter (0 is the prologue), and whether it earns the
   // reward icon (a Game Clear save, or any save of an Encore run).
   int location = 0;
+  // Optional host-recorded location label from reprise.txt (off-table saves).
+  std::string location_name;
   int chapter = 0;
   bool beaten = false;
   // Local time of the last write, "YYYY/MM/DD HH:MM".
