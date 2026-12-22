@@ -249,8 +249,15 @@ AreaDescription RoomPresence::DescribeArea(std::string area_id) const {
   AreaDescription result;
   result.id = NormalizeAreaId(std::move(area_id));
   const auto& table = AreaNameTable();
-  const auto it = table.find(result.id);
-  result.name = it != table.end() ? it->second : result.id;
+  if (const auto it = table.find(result.id); it != table.end()) {
+    result.name = it->second;
+  } else if (IsPs3Target()) {
+    const auto& ps3_table = Ps3AreaNameTable();
+    const auto ps3 = ps3_table.find(result.id);
+    result.name = ps3 != ps3_table.end() ? ps3->second : result.id;
+  } else {
+    result.name = result.id;
+  }
   return result;
 }
 

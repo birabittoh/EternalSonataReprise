@@ -1689,6 +1689,15 @@ Things worth knowing before you use it:
   immediately before the menu build reads it, which a mod writing guest memory
   from a per-frame tick cannot do reliably. Patching the branch is not an
   option either, since a recompilation translates the guest code at build time.
+- **`EternalSonataSetSaveLocationName(name)` (ABI v2) names off-table away-from-point saves.**
+  When `EternalSonataSetSaveAlwaysAllowed(1)` is active and the party is not
+  standing on a save point, `sub_82241190` normally zeroes the location id
+  ("Debug Save"). A mod can call `EternalSonataSetSaveLocation(id)` from its
+  `eternalsonata.save.started` handler for a stock `save_locations` id, or
+  `EternalSonataSetSaveLocationName(label)` for an area not in that table;
+  the host reserves id `240 + slot`, persists `save.location_name` in
+  `reprise.txt`, and serves it to both the in-game Save/Load menu and the
+  start screen's Saves page.
 - **Play time is exposed in whole seconds.** `EternalSonataGetPlayTime`,
   `EternalSonataSetPlayTime`, and `EternalSonataAddPlayTime` convert the game's
   saved 300 Hz clock and clamp it at `99:59:59`, the status screen's maximum.

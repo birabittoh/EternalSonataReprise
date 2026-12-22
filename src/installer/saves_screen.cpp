@@ -535,7 +535,8 @@ void SavesScreen::DrawSlot(int slot, ImVec2 min, ImVec2 max) {
     draw_->AddText(font_, line2, ImVec2(text_x, y), Col(kMuted, a), S("empty"));
   } else {
     // As the load menu shows them: the place, then the chapter; the date at its right.
-    const std::string place = SaveLocationName(info.location);
+    const std::string place =
+        !info.location_name.empty() ? info.location_name : SaveLocationName(info.location);
     draw_->AddText(font_, line2, ImVec2(text_x, y), Col(kText, 0.85f * a), place.c_str());
     y += line2 + 3.0f * u;
     const std::string chapter = SaveChapterName(info.chapter);

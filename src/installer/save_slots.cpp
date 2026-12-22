@@ -453,6 +453,7 @@ std::vector<SaveSlotInfo> ReadSaveSlots(const fs::path& user_data_root) {
     // Older records name no target; only PS3 mode wrote the camp flags.
     const std::string record = ReadText(dir / "reprise.txt");
     slot.target = RecordValue(record, "target");
+    slot.location_name = RecordValue(record, "save.location_name");
     if (slot.target.empty())
       slot.target = RecordValue(record, "ps3.camp_menu_flags").empty() ? "360" : "ps3";
     const Bytes head = ReadFile(file, kWrapHead + kHeaderSize + kThumbSize);
@@ -530,7 +531,12 @@ std::string WriteSaveSlot(const fs::path& user_data_root, int slot, const Prepar
   fs::create_directories(temp, ec);
   fs::create_directories(header.parent_path(), ec);
   const std::vector<uint8_t> head = ContentHeader(slot);
-  if (!WriteFile(temp / "savedata.txt", save.savedata.data(), save.savedata.size()) ||
+  Bytes savedata = save.savedata;
+  if (savedata.size() > kWrapHead + 9 && savedata[kWrapHead + 9] >= 240 &&
+      savedata[kWrapHead + 9] < 240 + kSaveSlotCount) {
+    savedata[kWrapHead + 9] = static_cast<uint8_t>(240 + slot);
+  }
+  if (!WriteFile(temp / "savedata.txt", savedata.data(), savedata.size()) ||
       !WriteFile(temp / "reprise.txt", save.record.data(), save.record.size())) {
     fs::remove_all(temp, ec);
     return Tr("saves", "err_write", rex::path_to_utf8(temp));
