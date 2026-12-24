@@ -40,6 +40,7 @@
 #include <SDL3/SDL_misc.h>
 
 #include "area_names.generated.h"
+#include "cloud_saves.h"
 #include "companion_seed.h"
 #include "eternalsonata_achievement_api.h"
 #include "eternalsonata_battle_api.h"
@@ -66,6 +67,8 @@ REXCVAR_DEFINE_BOOL(companion_enabled, true, "Companion",
                     "Mirror progress and screenshots to a paired phone (nothing is sent until paired)");
 REXCVAR_DEFINE_STRING(companion_server_url, "https://es.birabittoh.duckdns.org", "Companion",
                       "Companion server URL");
+REXCVAR_DEFINE_BOOL(companion_cloud_saves, true, "Companion",
+                    "Keep the save slots on the companion server, shared by the paired devices");
 
 // The engine's own entry points, declared from the API headers' function types
 // so the signatures cannot drift.
@@ -1283,7 +1286,8 @@ void Subscribe(rex::system::ModRegistry* reg) {
   on(ETERNALSONATA_PIANO_MUSIC_EVENT_UNLOCKED, refresh);
   on(ETERNALSONATA_MUSIC_EVENT_UNLOCKED, refresh);
   on(ETERNALSONATA_ITEM_EVENT_GAINED, refresh);
-  on(ETERNALSONATA_SAVE_EVENT_COMPLETED, [](const P&) {
+  on(ETERNALSONATA_SAVE_EVENT_COMPLETED, [](const P& p) {
+    NotifyCloudSaveWritten(static_cast<int>(p.u64));
     Count("saves_made");
     g->game_clear_check = true;
     g_poll_now = true;
@@ -1451,6 +1455,7 @@ void BindCompanionSystem(rex::Runtime* runtime, rex::ui::ImGuiDrawer* drawer,
     std::lock_guard<std::mutex> lock(g->mu);
     ReplayPersisted();
   }
+  if (REXCVAR_GET(companion_cloud_saves)) StartCloudSaves(user_data_root, dir);
   rcomp_set_variant(IsPs3Target() ? "ps3" : "360");
   rcomp_set_fetch_callback(
       [](void*, int what, int ok) { (what == 0 ? g_fetch_catalogue : g_fetch_state) = ok ? 1 : 0; },
@@ -1480,6 +1485,7 @@ void ShutdownCompanionSystem() {
     std::lock_guard<std::mutex> lock(s->mu);
     Save(true);
   }
+  StopCloudSaves();
   s->companion.reset();
   // Leaked on purpose: late guest-thread events may still look at g.
 }

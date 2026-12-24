@@ -449,6 +449,7 @@ set(ETERNALSONATA_SOURCES
     src/engine/score_piece_numbers.cpp
     src/engine/button_glyphs.cpp
     src/engine/achievement_system.cpp
+    src/engine/cloud_saves.cpp
     src/engine/companion_system.cpp
     src/engine/item_system.cpp
     src/engine/equipment_system.cpp

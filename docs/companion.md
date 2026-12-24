@@ -44,15 +44,17 @@ limited to one every 5 seconds; automatic ones have no limit.
 | Setting | Default | Meaning |
 |---|---|---|
 | `companion_enabled` | on | Turns the integration off completely (restart to apply). Even when on, nothing is sent until paired. |
+| `companion_cloud_saves` | on | Keeps the ten save slots on the server (restart to apply). |
 | `companion_server_url` | `https://es.birabittoh.duckdns.org` | Server to pair with (restart to apply). `http://` URLs work for local testing. |
 
-Neither is shown in the F4 settings; set them in `settings.toml` or on the command line.
+None is shown in the F4 settings; set them in `settings.toml` or on the command line.
 
 ## Files
 
 Everything is under `<user data>/companion/`:
 
 * `companion.json`: device token, install id, last acknowledged state.
+* `cloud/`, `cloud_save.json`: the cloud saves' working files and state.
 * `spool/`: screenshots waiting to upload (at most 4).
 * `eternalsonata_counters.json`: milestones that are latched, counted stats
   (battles won, saves made, ...), the highest progress seen for counter
@@ -119,7 +121,25 @@ the game logs a warning (`server ignored unknown ids`).
   triggers one.
 * A device name (the host name) and a random install id.
 
-No save files, no account credentials and no other files are sent.
+* The ten save slots, once paired (see below).
+
+No account credentials and no other files are sent.
+
+## Cloud saves
+
+Once paired, every save slot is kept on the server, each on its own, and every paired
+device gets it: a save made on one device appears in the same slot of the others within
+about 20 seconds, or when they start. If a slot was saved in on two devices, the save
+made last wins. The other stays on the server among the older saves (ten are kept per
+slot), which the app's Account page lists to download or restore. A download is the same
+zip the start screen's Saves page imports.
+
+The save a slot held before is also kept in `companion/cloud/replaced/`, one per slot.
+Deleting a slot empties it on that device only, until another device saves in it.
+
+`src/engine/cloud_saves.cpp` does this on a thread of its own. It swaps a slot's files
+only while the game's content worker (`sub_8223DC58`) is idle; the game reads the slots
+again each time its save or load menu opens.
 
 ## Releases
 

@@ -429,6 +429,15 @@ bool WriteThumbnail(const fs::path& path, const uint8_t* argb) {
 
 }  // namespace
 
+fs::path SaveSlotDirectory(const fs::path& user_data_root, int slot) {
+  return ContainerDir(user_data_root, slot);
+}
+
+bool IsSaveData(const std::vector<uint8_t>& data) {
+  return data.size() >= kWrapHead + k360Body && std::memcmp(data.data(), "SAV", 4) == 0 &&
+         U32(data.data() + kWrapHead) == kHeaderSize + kThumbSize;
+}
+
 std::vector<SaveSlotInfo> ReadSaveSlots(const fs::path& user_data_root) {
   std::vector<SaveSlotInfo> slots(kSaveSlotCount);
   for (int i = 0; i < kSaveSlotCount; ++i) {

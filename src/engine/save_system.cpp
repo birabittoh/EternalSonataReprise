@@ -64,6 +64,7 @@
 #include "eternalsonata_save_api.h"
 #include "save_record.h"
 #include "save_system.h"
+#include "cloud_saves.h"
 
 namespace eternalsonata {
 namespace {
@@ -563,6 +564,7 @@ REX_HOOK_RAW(sub_82236678) {
 // is actually outstanding.
 REX_EXTERN(__imp__sub_8223DC58);
 REX_HOOK_RAW(sub_8223DC58) {
+  std::lock_guard<std::mutex> content(eternalsonata::SaveContentMutex());
   // The job's buffers may be freed once it returns, so copy the picture first.
   bool saving = false;
   int slot = -1;

@@ -46,6 +46,11 @@ struct PreparedSave {
   bool needs_pfd = false;
 };
 
+// The slot's container on disk, there or not.
+std::filesystem::path SaveSlotDirectory(const std::filesystem::path& user_data_root, int slot);
+// Whether these are the bytes of a slot's savedata.txt, as the game reads it.
+bool IsSaveData(const std::vector<uint8_t>& data);
+
 std::vector<SaveSlotInfo> ReadSaveSlots(const std::filesystem::path& user_data_root);
 
 // Each returns an error message, empty on success.
