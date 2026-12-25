@@ -119,6 +119,13 @@ REXCVAR_DEFINE_BOOL(native_profile_zones, false, "Eternal Sonata",
                     "etc.). Off skips every clock read those zones make, at the cost of the "
                     "frame time summary and CPU/GPU verdict going blank.");
 
+// The texture mirror asks whether guest ranges are readable several times per
+// decoded texture; see ProbeReadableBytes.
+REXCVAR_DEFINE_BOOL(native_readable_probe, true, "Eternal Sonata",
+                    "Linux: check whether a guest range is readable with process_vm_readv "
+                    "instead of parsing /proc/self/maps on every call. Off uses the host page "
+                    "protection query.");
+
 REXCVAR_DEFINE_BOOL(native_deferred_recording, true, "Eternal Sonata",
                     "Record the frame's Vulkan commands on a worker thread instead of the "
                     "guest's render thread. Read at startup; Vulkan only.");
