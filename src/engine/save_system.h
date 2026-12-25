@@ -4,7 +4,10 @@
 // small internal surface the rest of the exe needs.
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
+#include <map>
+#include <string>
 
 namespace rex {
 class Runtime;
@@ -20,5 +23,13 @@ void BindSaveSystem(rex::Runtime* runtime);
 // The savecontentNN directory of a slot, or empty when the profile's save
 // root cannot be found.
 std::filesystem::path SaveContainerDirectory(int slot);
+
+// Writes `save.location_name` into the slot's reprise.txt record when the
+// current away-from-point save has a custom location label.
+void SaveLocationRecord(std::map<std::string, std::string>& record);
+
+// Guest string address for a host-reserved custom save location id (240..249)
+// when `block` is the save_locations BTX table (0x822F43F8), or 0 otherwise.
+uint32_t CustomSaveLocationTextFor(uint32_t block, uint32_t sid);
 
 }  // namespace eternalsonata
