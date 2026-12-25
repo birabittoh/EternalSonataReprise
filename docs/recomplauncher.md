@@ -5,6 +5,16 @@ RecompLauncher uses it instead of its built-in compatibility profile. This
 includes direct startup, settings, a headless preparation step, known-disc
 checksums, save locations and folder actions. Android uses its existing flow.
 
+## One game in two editions
+
+The manifest's `games` list shows the release as one game, **Eternal Sonata**,
+in two editions: Xbox 360 (`x360`) and PS3 (`ps3`, which names `x360` in
+`edition_of`). RecompLauncher 0.95 Beta 2 and later ask in Easy Setup which
+edition the player owns; older launchers show the two as separate games. Each
+edition asks only for its own copy (the `x360` or `ps3` input), is prepared
+into a folder of its own and plays it with its own `--game_version`. Saves and
+settings are shared, as they are without the launcher.
+
 ## Preparing a copy
 
 Select an Xbox 360 disc image, a PS3 disc image, or an extracted game folder.
@@ -12,28 +22,39 @@ Europe, North America and Japan use the same identification and installation
 pipeline as the game's own start screen. PS3 archives are unpacked and converted;
 Xbox 360 regional data is patched when needed. The pipeline identifies the
 executable against the supported releases before installing. A random folder
-or disc is rejected. The manifest deliberately leaves the `game` input's `check`
-empty: the launcher cannot express Xbox 360 **or** PS3 format checks in one
-profile.
+or disc is rejected, and so is the other console's copy: the setup prints
+`wrong-input x360` or `wrong-input ps3` with the reason, and the launcher asks
+for that copy again.
 
 Encrypted PS3 images from Redump are decrypted with built in disc keys. Any
 other encrypted image needs its matching `.dkey` or `.key` beside it, since
 headless setup never opens a key picker. A folder converted by an older version must be replaced from the
 original dump rather than silently accepted.
 
-The launcher invokes:
+The launcher invokes, for the edition being set up:
 
 ```text
-eternalsonata.exe --prepare-content --source=<disc-or-folder> --destination=<install>/assets/recomplauncher
+eternalsonata.exe --prepare-content --per-console --source-360=<disc-or-folder> --destination=<install>/assets/recomplauncher
+eternalsonata.exe --prepare-content --per-console --source-ps3=<disc-or-folder> --destination=<install>/assets/recomplauncher
 ```
+
+`--source-360` prepares into `<destination>/360` and `--source-ps3` into
+`<destination>/ps3`, each exactly as `--source` prepares into the destination
+itself, so setting one version up leaves the other as it is. Every successful
+run writes `<destination>/.eternalsonata-games` again, the file the launcher
+waits for. `--source=<disc-or-folder>` without `--per-console` still prepares
+straight into the destination.
 
 The launcher runs it again after every new release, with or without the
 player's copy (`keeps_copy`). When the destination already holds complete
-content from the same release, or no `--source` is given and it holds complete
+content from the same release, or no source is given and it holds complete
 content, it prints `progress 1 Already set up` and exits with 0 without
-copying anything. Only a different release, or content that is incomplete or
+copying anything. Without a source, `--per-console` checks every version
+folder present. Only a different release, or content that is incomplete or
 from an older conversion, is prepared again; without a source that exits with
-1 so the launcher asks for the copy.
+1 so the launcher asks for the copy. Content set up before the two editions, straight
+in `assets/recomplauncher`, is not either version's: the launcher asks for the
+copy once more.
 
 On Linux/macOS the executable is `eternalsonata`. This runs before SDL or the
 graphics runtime initializes. It writes flushed `progress <0..1> <message>`
@@ -56,8 +77,9 @@ the ownership marker, is refused and left alone. A failed rollback prints the
 location of the previous files. Do not run setup while the game is using the
 prepared directory.
 
-Play passes `--game_version=<prepared-folder> --show_start_screen=false
---user_data_root=<install>/recompdata --auto_update_enabled=false`.
+Play passes `--show_start_screen=false --user_data_root=<install>/recompdata
+--auto_update_enabled=false`, then the game's own
+`--game_version=<install>/assets/recomplauncher/360` (or `/ps3`).
 Command line cvars outrank `settings.toml` and are never saved, so this selects
 the prepared version for that session without replacing the standalone library
 selection.
@@ -89,7 +111,7 @@ its top, which is what RecompLauncher installs; the `.dmg` is unchanged.
 
 ## Disc verification
 
-`game.dumps` records full-image size and CRC32 values from Redump metadata,
+The `x360` and `ps3` inputs' `dumps` record full-image size and CRC32 values from Redump metadata,
 retrieved through the [Xbox 360 DAT](https://github.com/libretro/libretro-database/blob/master/metadat/redump/Microsoft%20-%20Xbox%20360.dat)
 and [PS3 DAT](https://github.com/libretro/libretro-database/blob/master/metadat/redump/Sony%20-%20PlayStation%203.dat)
 on 2026-11-05. The PS3 entries refer to encrypted Redump images; a decrypted
@@ -118,5 +140,6 @@ ctest --test-dir out/launcher-tests -C Release --output-on-failure
 
 They cover source preservation, replacement, installer failure, unfinished
 phases, unowned destinations, interrupted transactions, overlapping paths,
-invalid arguments and UTF-8 paths. Real disc extraction, PS3 conversion and
+invalid arguments, UTF-8 paths, and the two versions' folders with their
+refusal of the other console's copy. Real disc extraction, PS3 conversion and
 normal game startup additionally require the player's own copy and a game build.
