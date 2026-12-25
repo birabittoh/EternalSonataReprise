@@ -41,9 +41,9 @@
   },
   "games": [
     { "id": "x360", "name": "Eternal Sonata", "console": "x360", "inputs": ["x360"],
-      "args": ["--game_version={install}/assets/recomplauncher/360"] },
+      "args": ["--game_version={install}/assets/recomplauncher/360"], "opens": "game" },
     { "id": "ps3", "name": "Eternal Sonata", "console": "ps3", "inputs": ["ps3"],
-      "args": ["--game_version={install}/assets/recomplauncher/ps3"], "edition_of": "x360" }
+      "args": ["--game_version={install}/assets/recomplauncher/ps3"], "edition_of": "x360", "opens": "game" }
   ],
   "config": [
     {
