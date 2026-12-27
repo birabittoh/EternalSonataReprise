@@ -1,5 +1,6 @@
 // Standalone tests. No game data, generated guest code or GPU required.
 #include "present_pacing.h"
+#include "native_asset_copy.h"
 #include "d3d12_pipeline_recipe.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -227,6 +228,55 @@ ScopedPresentPacer::Clock::time_point Count(bool timed) {
                : ScopedPresentPacer::Clock::time_point{};
 }
 
+void TestAssetCopy() {
+  using namespace asset_copy;
+  Chunk file{0x82466C38, 0xE1000000, 131072, 131075};
+  for (uint8_t flags : {1, 2, 3, 4, 255})
+    CHECK(file.Bytes(flags) == 0);
+  CHECK(file.Bytes(0) == file.available);
+  file.Advance(file.Bytes(0));
+  CHECK(file.source == 0x82486C38 && file.destination == 0xE1020000);
+  CHECK(file.available == 0 && file.remaining == 3 && !file.Bytes(0));
+  file.available = 32;
+  CHECK(file.Bytes(0) == 3);
+  file.Advance(file.Bytes(0));
+  CHECK(file.available == 29 && !file.remaining && !file.Bytes(0));
+  file.remaining = 32;
+  file.source = 0x82FFFFF0;
+  CHECK(!file.Bytes(0));
+  file.source = 0x82466C38;
+  file.destination = 0xFFFFFFF0;
+  CHECK(!file.Bytes(0));
+  file.destination = 0xE0001000;
+  file.available = 131073;
+  CHECK(!file.Bytes(0));
+  file.available = 32;
+  file.remaining = 0xFFFFFFFF;
+  CHECK(!file.Bytes(0));
+  const uint32_t src = 0xEB969E88, dst = 0x40100030;
+  CHECK(CanSwap16(dst, src, 0x20001, 2, 230400));
+  CHECK(!CanSwap16(src, src, 0x20001, 2, 4));
+  CHECK(!CanSwap16(dst, src + 8, 0x20001, 2, 32));
+  CHECK(!CanSwap16(dst, src, 0x20001, 4, 32));
+  CHECK(!CanSwap16(dst, src, 0x40001, 2, 32));
+  CHECK(!CanSwap16(dst, src, 0x20001, 2, 0x80000010));
+  CHECK(!CanSwap16(dst, 0xFFFFFFF8, 0x20001, 2, 40));
+  CHECK(!CanSwap16(dst, src, 0x20001, 2, 0));
+  std::vector<uint8_t> input(2 * 65536);
+  for (uint32_t i = 0; i < 65536; ++i) {
+    input[2 * i] = uint8_t(i >> 8);
+    input[2 * i + 1] = uint8_t(i);
+  }
+  for (uint32_t count : {1u, 7u, 16u, 67u, 65536u}) {
+    std::vector<uint8_t> swapped(count * 2 + 4, 0xCD);
+    Swap16(swapped.data() + 2, input.data(), count);
+    for (uint32_t i = 0; i < 2 * count; ++i)
+      CHECK(swapped[2 + i] == input[i ^ 1]);
+    CHECK(swapped[1] == 0xCD && swapped[2 + count * 2] == 0xCD);
+  }
+  std::puts("PASS: stored chunk cursors, compression fallback, alias rejection, all 65536 words");
+}
+
 void TestChannelExpansion() {
   constexpr uint32_t width = 257;
   std::array<uint8_t, width * 2> input{};
@@ -428,6 +478,7 @@ int main() {
   TestGuestPages();
 #endif
   TestLayout();
+  TestAssetCopy();
   TestChannelExpansion();
   TestPages();
   TestRecipes();

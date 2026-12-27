@@ -422,6 +422,7 @@ set(ETERNALSONATA_SOURCES
     src/engine/battle_intro_overview.cpp
     src/engine/battle_start_positions.cpp
     src/engine/async_load_order.cpp
+    src/engine/native_asset_copy.cpp
     src/engine/eternalsonata_voice.cpp
     src/engine/eternalsonata_options.cpp
     src/engine/eternalsonata_presence.cpp
