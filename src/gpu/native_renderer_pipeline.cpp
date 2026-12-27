@@ -11,6 +11,7 @@
 #include <rex/logging.h>
 
 #include "guest_shaders.h"
+#include "d3d12_pipeline_recipe.h"
 #include "native_renderer_plume.h"
 #include "native_renderer_plume_internal.h"
 #include "native_renderer_profile.h"
@@ -643,6 +644,18 @@ struct GuestPipeline {
 namespace {
 
 std::vector<std::unique_ptr<GuestPipeline>> g_pipelines;
+
+// Keep speculative objects separate until the *entire* live request matches.
+// In particular, never take a guest declaration identity from a file.
+struct PreparedPipeline {
+  PipelineRecipe recipe;
+  std::unique_ptr<GuestPipeline> object;
+};
+std::vector<PreparedPipeline> g_prepared;
+std::vector<PipelineRecipe> g_recipes;
+bool g_collect_recipes = false;
+bool g_warming = false;
+
 std::unique_ptr<RenderPipelineLayout> g_layout;
 bool g_layout_failed = false;
 
@@ -969,6 +982,21 @@ const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
     }
   }
 
+  PipelineRecipe recipe{};
+  const bool collect = g_collect_recipes && !g_warming && PipelineRecipe::Capture(request, recipe);
+  if (collect) {
+    for (auto& prepared : g_prepared) {
+      if (prepared.object && prepared.recipe == recipe) {
+        prepared.object->key = key;
+        g_pipelines.push_back(std::move(prepared.object));
+        if (RememberRecipe(g_recipes, recipe))
+          PlumeNotePipelineCreated();
+        ++g_hits;
+        return g_pipelines.back().get();
+      }
+    }
+  }
+
   if (decl.truncated) {
     Refuse(kRefuseTooManyElements, "raise kMaxVertexElements, or the declaration layout is wrong", request.vertex_slot, request.pixel_slot);
     return nullptr;
@@ -1250,7 +1278,9 @@ const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
   desc.multisampling.sampleCount = request.samples;
   desc.alphaToCoverageEnabled = key.alpha_to_coverage != 0;
 
-  {
+  if (g_warming) {
+    pipeline->pipeline = device->createGraphicsPipeline(desc);
+  } else {
     HitchTimer hitch(g_hitch.pipeline_ns, g_hitch.pipelines);
     pipeline->pipeline = device->createGraphicsPipeline(desc);
   }
@@ -1260,7 +1290,11 @@ const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
            "disagree with what the blobs declare", request.vertex_slot, request.pixel_slot);
     return nullptr;
   }
-  PlumeNotePipelineCreated();
+  if (collect && RememberRecipe(g_recipes, recipe)) {
+    PlumeNotePipelineCreated();
+  } else if (!g_warming && !g_collect_recipes) {
+    PlumeNotePipelineCreated();
+  }
   pipeline->desc = desc;
   pipeline->has_desc = request.has_color_target;
 
@@ -1311,7 +1345,45 @@ void LogPipelineSummary() {
   }
 }
 
+void WarmGuestPipelines(const std::vector<PipelineRecipe>& recipes) {
+  if (g_collect_recipes || !g_pipelines.empty())
+    return;
+  g_collect_recipes = true;
+  if (recipes.empty())
+    return;
+  g_recipes.reserve(recipes.size());
+  g_prepared.reserve(recipes.size());
+  const auto start = std::chrono::steady_clock::now();
+  g_warming = true;
+  for (const auto& recipe : recipes) {
+    PipelineRequest request{};
+    VertexDeclaration decl{};
+    if (!recipe.Restore(request, decl) ||
+        std::find(g_recipes.begin(), g_recipes.end(), recipe) != g_recipes.end())
+      continue;
+    if (AcquireGuestPipeline(request)) {
+      // The normal list is empty at entry and emptied after every success.
+      // Warming cannot change lookup order or install a stale live key.
+      g_prepared.push_back({recipe, std::move(g_pipelines.back())});
+      g_pipelines.pop_back();
+      g_recipes.push_back(recipe);
+    }
+  }
+  g_warming = false;
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  REXLOG_INFO("native_renderer: prepared {} of {} D3D12 pipelines in {:.1f} ms",
+              g_prepared.size(), recipes.size(), std::chrono::duration<double, std::milli>(elapsed).count());
+}
+
+bool GetGuestPipelineRecipes(std::vector<uint8_t>& data) {
+  return g_collect_recipes && WriteRecipes(g_recipes, data);
+}
+
 void ShutdownGuestPipelines() {
+  g_prepared.clear();
+  g_recipes.clear();
+  g_collect_recipes = false;
+  g_warming = false;
   g_pipelines.clear();
   for (auto& shader : g_vertex_shaders)
     shader.reset();
