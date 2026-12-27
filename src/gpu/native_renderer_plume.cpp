@@ -529,23 +529,22 @@ std::filesystem::path g_pipeline_cache_path;
 
 std::filesystem::path PipelineCachePath() {
   if (g_backend.api_name == "D3D12" && !g_pipeline_cache_path.empty())
-    return g_pipeline_cache_path.parent_path() / "reprise-d3d12-v2.bin";
+    return g_pipeline_cache_path.parent_path() / "pipelines-d3d12.bin";
   return g_pipeline_cache_path;
 }
 
-bool LoadRecipes(const std::filesystem::path& path, std::vector<PipelineRecipe>& recipes) {
+void LoadRecipes(const std::filesystem::path& path, std::vector<PipelineRecipe>& recipes) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in)
-    return false;
+    return;
   const std::streamoff bytes = in.tellg();
   if (bytes > 0 && uint64_t(bytes) <= kPipelineRecipeMaxBytes) {
     std::vector<uint8_t> data(static_cast<size_t>(bytes));
     in.seekg(0);
     if (in.read(reinterpret_cast<char*>(data.data()), bytes) && ReadRecipes(data, recipes))
-      return true;
+      return;
   }
   REXLOG_WARN("native_renderer: ignoring malformed D3D12 pipeline cache");
-  return false;
 }
 
 void PrepareD3D12Pipelines() {
@@ -554,12 +553,8 @@ void PrepareD3D12Pipelines() {
   const auto path = PipelineCachePath();
   if (path.empty())
     return;
-  // Same integer layout. Never overwrite the original, which only supports
-  // 256 entries, when the two executables share a portable profile.
   std::vector<PipelineRecipe> recipes;
-  if (!LoadRecipes(path, recipes) &&
-      LoadRecipes(path.parent_path() / "reprise-d3d12-v1.bin", recipes))
-    PlumeNotePipelineCreated();
+  LoadRecipes(path, recipes);
   WarmGuestPipelines(recipes);
 }
 

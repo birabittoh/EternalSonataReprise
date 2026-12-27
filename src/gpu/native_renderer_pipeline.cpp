@@ -1359,7 +1359,7 @@ void WarmGuestPipelines(const std::vector<PipelineRecipe>& recipes) {
     PipelineRequest request{};
     VertexDeclaration decl{};
     if (!recipe.Restore(request, decl) ||
-        std::find(g_recipes.begin(), g_recipes.end(), recipe) != g_recipes.end())
+        FindRecipe(g_recipes, recipe) != g_recipes.end())
       continue;
     if (AcquireGuestPipeline(request)) {
       // The normal list is empty at entry and emptied after every success.

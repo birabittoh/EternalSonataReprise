@@ -114,11 +114,17 @@ inline constexpr uint32_t kRecipeMagic = 0x31505345u;  // "ESP1" on Windows
 inline constexpr size_t kPipelineRecipeMaxBytes =
     2 * sizeof(uint32_t) + kPipelineRecipeLimit * sizeof(PipelineRecipe);
 
+// A predicate because MSVC's vectorized std::find rejects this size under clang.
+inline auto FindRecipe(const std::vector<PipelineRecipe>& recipes, const PipelineRecipe& recipe) {
+  return std::find_if(recipes.begin(), recipes.end(),
+                      [&](const PipelineRecipe& other) { return other == recipe; });
+}
+
 // Oldest first. Update only on the first real use of a prepared object or
 // after creating a new one, never on the per-draw lookup path. A full cache
 // must continue learning when the player enters a new area.
 inline bool RememberRecipe(std::vector<PipelineRecipe>& recipes, PipelineRecipe recipe) {
-  const auto it = std::find(recipes.begin(), recipes.end(), recipe);
+  const auto it = FindRecipe(recipes, recipe);
   const bool added = it == recipes.end();
   if (!added)
     recipes.erase(it);
