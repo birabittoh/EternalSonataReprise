@@ -2458,15 +2458,23 @@ void FrameResolve(uint32_t source, uint8_t* memory_base, const TextureFetch& des
       return;
     }
   } else if (target->samples > 1) {
-    // Straight into the destination: the resolve takes a rectangle, so this
-    // costs no more than the copy it replaces.
-    Transition(commands, target->texture.get(), target->layout, RenderBarrierStage::COPY,
-               RenderTextureLayout::RESOLVE_SOURCE);
+    // Resolve the full MSAA source to its single-sample scratch, then copy the
+    // requested region. Avoid ResolveSubresourceRegion/partial resolve here:
+    // some old D3D12 drivers hit DXGI_ERROR_INVALID_CALL (0x887A0001 / device
+    // removed) on partial MSAA resolves.
+    TargetImage single = SingleSampled(commands, target);
+    if (!single.texture) {
+      ++g_resolves_dropped;
+      return;
+    }
+    Transition(commands, single.texture, *single.layout, RenderBarrierStage::COPY,
+               RenderTextureLayout::COPY_SOURCE);
     Transition(commands, destination->texture.get(), destination->layout, RenderBarrierStage::COPY,
-               RenderTextureLayout::RESOLVE_DEST);
-    const RenderRect rect(host_x1, host_y1, host_x2, host_y2);
-    commands->resolveTextureRegion(destination->texture.get(), uint32_t(host_place_x),
-                                   uint32_t(host_place_y), target->texture.get(), &rect);
+               RenderTextureLayout::COPY_DEST);
+    commands->copyTextureRegion(
+        RenderTextureCopyLocation::Subresource(destination->texture.get()),
+        RenderTextureCopyLocation::Subresource(single.texture),
+        uint32_t(host_place_x), uint32_t(host_place_y), 0, &box);
   } else {
     Transition(commands, target->texture.get(), target->layout, RenderBarrierStage::COPY,
                RenderTextureLayout::COPY_SOURCE);
