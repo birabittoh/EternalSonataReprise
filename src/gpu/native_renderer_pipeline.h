@@ -38,7 +38,6 @@
 #pragma once
 
 #include <cstdint>
-#include <vector>
 
 #include "native_renderer_d3d.h"
 #include "native_renderer_state.h"
@@ -165,10 +164,5 @@ void LogPipelineSummary();
 
 // Drop every pipeline. The device is going away, so this has to run first.
 void ShutdownGuestPipelines();
-
-// Call once on the initialized backend, before the first guest draw.
-struct PipelineRecipe;
-void WarmGuestPipelines(const std::vector<PipelineRecipe>& recipes);
-bool GetGuestPipelineRecipes(std::vector<uint8_t>& data);
 
 }  // namespace eternalsonata

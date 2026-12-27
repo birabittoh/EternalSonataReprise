@@ -39,22 +39,12 @@
 #include "native_renderer_frame.h"
 #include "native_renderer_texture.h"
 #include "native_renderer_pipeline.h"
-#include "d3d12_pipeline_recipe.h"
 #include "native_renderer_plume_internal.h"
 #include "native_renderer_profile.h"
-#include "present_pacing.h"
-#include "timed_present.h"
 
 REXCVAR_DECLARE(bool, native_deferred_recording);
 REXCVAR_DECLARE(bool, native_upload_pages);
-REXCVAR_DECLARE(bool, native_target_reserve);
 REXCVAR_DECLARE(int32_t, native_texture_budget_mb);
-REXCVAR_DEFINE_BOOL(native_pipeline_warmup, true, "Eternal Sonata",
-                    "Prepare previously observed single-sample D3D12 pipelines at startup.");
-#ifdef _WIN32
-REXCVAR_DEFINE_INT32(native_present_lead_us, 10500, "Eternal Sonata",
-                     "D3D12 fixed-60 GPU headroom in microseconds (0 for inline present).");
-#endif
 
 namespace plume {
 #ifdef _WIN32
@@ -251,9 +241,6 @@ uint32_t g_slot = 0;
 std::atomic<uint64_t> g_retired_frame{~0ull};
 
 PlumeBackend g_backend;
-#ifdef _WIN32
-TimedPresent g_timed_present;
-#endif
 std::atomic<bool> g_ready{false};
 
 // Set from the UI thread when the window resizes, consumed by the next present
@@ -314,25 +301,6 @@ uint64_t g_present_failures = 0;
 uint64_t g_resize_failures = 0;
 
 void OwePresentWait() { g_present_debt = std::min(g_present_debt + 1, kMaxFrameLatency); }
-
-void NoteFailedPresent() {
-  OwePresentWait();
-  if (++g_present_failures == 1) {
-    REXLOG_WARN(
-        "native_renderer: Plume present failed, 0x{:08X} (device removed reason 0x{:08X}); the "
-        "swap chain may be out of date",
-        uint32_t(g_backend.swap_chain->getLastError()),
-        uint32_t(g_backend.swap_chain->getDeviceRemovedReason()));
-  }
-  g_resize_pending.store(true, std::memory_order_release);
-}
-
-void FinishPendingPresent() {
-#ifdef _WIN32
-  if (!g_timed_present.Drain())
-    NoteFailedPresent();
-#endif
-}
 
 // Whether the frame's command list is currently open. The guest opens it at its
 // first render call of the frame and the present closes it; see
@@ -521,46 +489,14 @@ bool RebuildSwapChain(void* window_handle) {
 // stalls for seconds, every session.
 constexpr auto kPipelineCacheSaveDelay = std::chrono::seconds(3);
 uint32_t g_pipelines_unsaved = 0;
-std::chrono::steady_clock::time_point g_first_unsaved_pipeline;
 std::chrono::steady_clock::time_point g_last_pipeline_created;
 std::atomic<bool> g_pipeline_cache_writing{false};
 
 std::filesystem::path g_pipeline_cache_path;
 
-std::filesystem::path PipelineCachePath() {
-  if (g_backend.api_name == "D3D12" && !g_pipeline_cache_path.empty())
-    return g_pipeline_cache_path.parent_path() / "pipelines-d3d12.bin";
-  return g_pipeline_cache_path;
-}
-
-void LoadRecipes(const std::filesystem::path& path, std::vector<PipelineRecipe>& recipes) {
-  std::ifstream in(path, std::ios::binary | std::ios::ate);
-  if (!in)
-    return;
-  const std::streamoff bytes = in.tellg();
-  if (bytes > 0 && uint64_t(bytes) <= kPipelineRecipeMaxBytes) {
-    std::vector<uint8_t> data(static_cast<size_t>(bytes));
-    in.seekg(0);
-    if (in.read(reinterpret_cast<char*>(data.data()), bytes) && ReadRecipes(data, recipes))
-      return;
-  }
-  REXLOG_WARN("native_renderer: ignoring malformed D3D12 pipeline cache");
-}
-
-void PrepareD3D12Pipelines() {
-  if (g_backend.api_name != "D3D12" || !REXCVAR_GET(native_pipeline_warmup))
-    return;
-  const auto path = PipelineCachePath();
-  if (path.empty())
-    return;
-  std::vector<PipelineRecipe> recipes;
-  LoadRecipes(path, recipes);
-  WarmGuestPipelines(recipes);
-}
+std::filesystem::path PipelineCachePath() { return g_pipeline_cache_path; }
 
 void LoadPipelineCache() {
-  if (g_backend.api_name == "D3D12")
-    return;  // The guest pipeline builder needs the ready device below.
   if (g_backend.api_name != "Vulkan") {
     REXLOG_INFO("native_renderer: {} backend has no pipeline cache support", g_backend.api_name);
     return;
@@ -579,7 +515,8 @@ void LoadPipelineCache() {
               data.size() / 1024);
 }
 
-void WritePipelineCache(const std::filesystem::path& path, std::vector<uint8_t> data) {
+void WritePipelineCache(std::vector<uint8_t> data) {
+  const auto path = PipelineCachePath();
   if (path.empty())
     return;
   std::error_code ec;
@@ -606,26 +543,17 @@ void SavePipelineCache(bool wait) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   std::vector<uint8_t> data;
-  if (!g_backend.device)
+  if (!g_backend.device || !g_backend.device->getPipelineCacheData(data) || data.empty())
     return;
-  if (g_backend.api_name == "D3D12") {
-    if (!GetGuestPipelineRecipes(data)) {
-      g_pipelines_unsaved = 0;
-      return;
-    }
-  } else if (!g_backend.device->getPipelineCacheData(data) || data.empty()) {
-    return;
-  }
-  const auto path = PipelineCachePath();
   g_pipelines_unsaved = 0;
   if (wait) {
-    WritePipelineCache(path, std::move(data));
+    WritePipelineCache(std::move(data));
     return;
   }
   // Detached, since the process may end without a shutdown to join it.
   g_pipeline_cache_writing.store(true, std::memory_order_release);
-  std::thread([path, data = std::move(data)]() mutable {
-    WritePipelineCache(path, std::move(data));
+  std::thread([data = std::move(data)]() mutable {
+    WritePipelineCache(std::move(data));
     g_pipeline_cache_writing.store(false, std::memory_order_release);
   }).detach();
 }
@@ -633,14 +561,8 @@ void SavePipelineCache(bool wait) {
 // Android kills the process rather than shutting it down, so the cache is
 // saved once pipeline creation has gone quiet instead of only at exit.
 void MaybeSavePipelineCache() {
-  if (!g_pipelines_unsaved)
-    return;
-  // On Windows the title can hard-exit. Bound the interval even when a
-  // sequence of new scenes leaves no quiet period for a recipe save.
-  const auto now = std::chrono::steady_clock::now();
-  const bool d3d12 = g_backend.api_name == "D3D12";
-  if (now - g_last_pipeline_created >= (d3d12 ? std::chrono::seconds(1) : kPipelineCacheSaveDelay) ||
-      (d3d12 && now - g_first_unsaved_pipeline >= std::chrono::seconds(5)))
+  if (g_pipelines_unsaved != 0 &&
+      std::chrono::steady_clock::now() - g_last_pipeline_created >= kPipelineCacheSaveDelay)
     SavePipelineCache(false);
 }
 
@@ -651,9 +573,8 @@ void PlumeSetPipelineCachePath(std::filesystem::path path) {
 }
 
 void PlumeNotePipelineCreated() {
+  ++g_pipelines_unsaved;
   g_last_pipeline_created = std::chrono::steady_clock::now();
-  if (++g_pipelines_unsaved == 1)
-    g_first_unsaved_pipeline = g_last_pipeline_created;
 }
 
 RenderDevice* PlumeDevice() {
@@ -890,31 +811,24 @@ bool InitPlumeBackend(void* window_handle, void* window_view) {
       vsync ? "on" : "off", g_present_wait ? "on" : "off (vsync will quantise the frame rate)");
 
   // D3D12MA grows the default heap in the middle of a draw when a scene's
-  // textures first arrive. On discrete GPUs reserve a block before exposing
-  // the backend. A second area can exhaust the first 64 MiB block, so allow
-  // a second block on larger GPUs when the user opts into preallocation.
+  // textures first arrive. Reserve one block for discrete GPUs with room
+  // for it and let the allocator handle subsequent growth.
   const int32_t budget = REXCVAR_GET(native_texture_budget_mb);
   if (g_backend.api_name == "D3D12" && REXCVAR_GET(native_upload_pages) &&
       (budget <= 0 || budget >= 128) && description.dedicatedVideoMemory >= (2ull << 30)) {
     RenderPoolDesc pool{};
     pool.heapType = RenderHeapType::DEFAULT;
-    pool.minBlockCount = REXCVAR_GET(native_target_reserve) &&
-                                 description.dedicatedVideoMemory >= (8ull << 30) &&
-                                 (budget <= 0 || budget >= 256)
-                             ? 2
-                             : 1;
+    pool.minBlockCount = 1;
     g_backend.texture_pool = g_backend.device->createPool(pool);
     // Upload buffers use a separate CPU-visible heap. A room can request
     // many pages plus dedicated large atlases before the first slot retires.
     // Reserve the first block here so the first busy draw needn't grow it.
     pool.heapType = RenderHeapType::UPLOAD;
-    pool.minBlockCount = 1;
     pool.allowOnlyBuffers = true;
     g_backend.texture_upload_pool = g_backend.device->createPool(pool);
   }
 
   g_ready.store(true, std::memory_order_release);
-  PrepareD3D12Pipelines();
   return true;
 }
 
@@ -943,7 +857,6 @@ bool PlumeFlushGuestWork() {
 void PlumePresentFrame() {
   if (!g_ready.load(std::memory_order_acquire))
     return;
-  FinishPendingPresent();
   ProfileZone present_zone(kPhasePresent);
   MaybeSavePipelineCache();
 
@@ -1097,27 +1010,19 @@ void PlumePresentFrame() {
   g_backend.queue->executeCommandLists(&submit, 1, &wait, 1, &signal, 1, submitting.fence.get());
   submitting.submitted = true;
   submitting.frame_index = recording_frame;
-
-  bool queued = false;
-#ifdef _WIN32
-  if (g_backend.api_name == "D3D12" && !g_vsync_applied.load(std::memory_order_relaxed) &&
-      ScopedPresentPacer::Available()) {
-    const int lead = std::clamp(REXCVAR_GET(native_present_lead_us), 0, 14000);
-    TimedPresent::Clock::time_point base;
-    present_zone.Exclude(ScopedPresentPacer::BeforeSwap(lead > 0 ? &base : nullptr));
-    if (lead > 0) {
-      // Keep the simulation clock on the guest thread. The next frame's CPU
-      // work overlaps this tail of GPU execution, with at most one flip due.
-      const auto target = base + std::chrono::microseconds(lead);
-      queued = g_timed_present.Schedule(target, [swap = g_backend.swap_chain.get(), image,
-                                                signal]() mutable {
-        return swap->present(image, &signal, 1);
-      });
+  // A failed Present does not top the frame latency semaphore back up either, so
+  // it owes the same debt an early return does.
+  if (!g_backend.swap_chain->present(image, &signal, 1)) {
+    OwePresentWait();
+    if (++g_present_failures == 1) {
+      REXLOG_WARN(
+          "native_renderer: Plume present failed, 0x{:08X} (device removed reason 0x{:08X}); the "
+          "swap chain may be out of date",
+          uint32_t(g_backend.swap_chain->getLastError()),
+          uint32_t(g_backend.swap_chain->getDeviceRemovedReason()));
     }
+    g_resize_pending.store(true, std::memory_order_release);
   }
-#endif
-  if (!queued && !g_backend.swap_chain->present(image, &signal, 1))
-    NoteFailedPresent();
 #if defined(__ANDROID__)
   // A few seconds of real frames, so a driver that dies compiling the first
   // pipelines still gets the picker on the next launch.
@@ -1156,7 +1061,6 @@ void PlumePresentFrame() {
 void PlumePresentOverlayOnly() {
   if (!g_ready.load(std::memory_order_acquire) || g_recording)
     return;
-  FinishPendingPresent();
 
   if (g_surface_lost.exchange(false, std::memory_order_acq_rel))
     ReleaseSwapChain();
@@ -1233,10 +1137,6 @@ void PlumeNotifyResize(uint32_t pixel_width, uint32_t pixel_height) {
 
 void ShutdownPlumeBackend() {
   g_ready.store(false, std::memory_order_release);
-  FinishPendingPresent();
-#ifdef _WIN32
-  g_timed_present.Stop();
-#endif
 
   // Order matters: the queue has to be idle before anything it referenced is
   // destroyed, and the swap chain has to go before the queue that made it.

@@ -1434,17 +1434,22 @@ std::vector<GeneratedLevel> BuildGeneratedLevels(MipChainSource source) {
   return levels;
 }
 
-// A completed generated chain replaces its single-level placeholder atomically.
+// Reuse a complete chain on refresh. A newly created chain replaces the
+// single-level placeholder only after every level has been staged.
 bool UploadLevels(const std::vector<GeneratedLevel>& levels, uint32_t width, uint32_t height,
-                  RenderFormat format, std::unique_ptr<RenderTexture>& created, uint64_t& bytes) {
+                  RenderFormat format, RenderTexture* existing,
+                  std::unique_ptr<RenderTexture>& created, uint64_t& bytes) {
   RenderDevice* device = PlumeDevice();
   RenderCommandQueue* queue = PlumeQueue();
   if (device == nullptr || queue == nullptr || levels.empty())
     return false;
-  created = CreateMirrorTexture(device,
-      RenderTextureDesc::Texture2D(width, height, uint32_t(levels.size()), format));
-  if (!created)
-    return false;
+  if (!existing) {
+    created = CreateMirrorTexture(
+        device, RenderTextureDesc::Texture2D(width, height, uint32_t(levels.size()), format));
+    if (!created)
+      return false;
+    existing = created.get();
+  }
   const uint64_t staging_size = levels.back().offset + levels.back().data.size();
   auto staging = AllocateStaging(device, staging_size);
   auto* mapped = staging.data;
@@ -1457,29 +1462,29 @@ bool UploadLevels(const std::vector<GeneratedLevel>& levels, uint32_t width, uin
   if (upload == nullptr)
     return false;
   upload->barriers(RenderBarrierStage::COPY,
-                   RenderTextureBarrier(created.get(), RenderTextureLayout::COPY_DEST));
+                   RenderTextureBarrier(existing, RenderTextureLayout::COPY_DEST));
   for (uint32_t mip = 0; mip < levels.size(); ++mip) {
     const GeneratedLevel& level = levels[mip];
     upload->copyTextureRegion(
-        RenderTextureCopyLocation::Subresource(created.get(), mip),
+        RenderTextureCopyLocation::Subresource(existing, mip),
         RenderTextureCopyLocation::PlacedFootprint(staging.buffer, format, level.width,
                                                    level.height, 1, level.row_texels,
                                                    staging.offset + level.offset));
   }
   upload->barriers(RenderBarrierStage::GRAPHICS,
-                   RenderTextureBarrier(created.get(), RenderTextureLayout::SHADER_READ));
+                   RenderTextureBarrier(existing, RenderTextureLayout::SHADER_READ));
   EndUpload(staging_size);
   bytes = staging_size;
   return true;
 }
 
-// Upload authored levels as-is. For generated chains, both a first bind and a
-// refresh hand off a private copy of level zero after staging it for this frame.
+// Upload authored levels as-is. Only a first bind may defer generated mips.
+// Refreshes must finish the whole chain even when writes outpace the worker.
 // An in-place write returns no new texture. A nonzero byte count distinguishes
 // that success from an early failure.
 std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const TextureFetch& fetch,
                                                const FormatInfo& info, RenderTexture* existing,
-                                               uint64_t& bytes_out, MipChainSource& deferred) {
+                                               uint64_t& bytes_out, MipChainSource* deferred) {
   bytes_out = 0;
   ProfileZone zone(kPhaseTextureUpload);
   HitchTimer hitch(g_hitch.upload_ns, g_hitch.uploads);
@@ -1612,7 +1617,8 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
       expanding ? width_blocks * info.block_bytes : upload_row_bytes;
 
   std::vector<uint8_t> texels;
-  if (deferred.levels <= 1)
+  const uint32_t generated = GeneratedMipLevelCount(fetch);
+  if (generated <= 1)
     texels = std::move(g_level_scratch[0]);
   uint32_t origin_x = 0, origin_y = 0;
   PackedLevel0Origin(fetch, info, origin_x, origin_y);
@@ -1683,6 +1689,30 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
   }
 
   std::unique_ptr<RenderTexture> created;
+  MipChainSource source;
+  if (generated > 1) {
+    source.width = fetch.width;
+    source.height = fetch.height;
+    source.upload_row_bytes = upload_row_bytes;
+    source.upload_row_texels = upload_row_texels;
+    source.width_blocks = width_blocks;
+    source.height_blocks = height_blocks;
+    source.format = fetch.format;
+    source.block_bytes = info.block_bytes;
+    source.decoded = IsBlockExpand(info.expand);
+    source.levels = generated;
+    if (!deferred) {
+      source.texels = std::move(texels);
+      if (!UploadLevels(BuildGeneratedLevels(std::move(source)), fetch.width, fetch.height,
+                        info.host, existing, created, bytes_out)) {
+        CountRefusal(g_refused_upload);
+        return nullptr;
+      }
+      ++g_generated_mip_textures;
+      ++g_decoded;
+      return created;
+    }
+  }
   if (existing == nullptr) {
     created = CreateMirrorTexture(device,
                                   RenderTextureDesc::Texture2D(fetch.width, fetch.height, 1, info.host));
@@ -1721,17 +1751,9 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
   EndUpload(texels.size());
 
   bytes_out = texels.size();
-  if (deferred.levels > 1) {
-    deferred.width = fetch.width;
-    deferred.height = fetch.height;
-    deferred.upload_row_bytes = upload_row_bytes;
-    deferred.upload_row_texels = upload_row_texels;
-    deferred.width_blocks = width_blocks;
-    deferred.height_blocks = height_blocks;
-    deferred.format = fetch.format;
-    deferred.block_bytes = info.block_bytes;
-    deferred.decoded = IsBlockExpand(info.expand);
-    deferred.texels = std::move(texels);
+  if (generated > 1) {
+    source.texels = std::move(texels);
+    *deferred = std::move(source);
   } else {
     RecycleLevel(0, texels);
   }
@@ -2197,9 +2219,8 @@ void ForgetMipChain(MirroredTexture* entry) {
   if (!id)
     return;
   g_mip_pending.erase(id);
-  // Rapidly changing textures can replace several jobs before the worker
-  // reaches them. Drop superseded inputs now. A job already running will
-  // fail the pending-id check when its result comes back.
+  // Release the first upload's source if it is still queued. A job already
+  // running will fail the pending-id check when its result comes back.
   std::lock_guard<std::mutex> lock(g_mip_mutex);
   const auto queued = std::find_if(g_mip_queue.begin(), g_mip_queue.end(),
                                    [id](const MipJob& job) { return job.id == id; });
@@ -2231,7 +2252,7 @@ void ApplyMipChains() {
     HitchTimer hitch(g_hitch.upload_ns, g_hitch.uploads);
     std::unique_ptr<RenderTexture> created;
     uint64_t bytes = 0;
-    if (!UploadLevels(job.levels, job.width, job.height, job.format, created, bytes))
+    if (!UploadLevels(job.levels, job.width, job.height, job.format, nullptr, created, bytes))
       continue;
     ReplaceEntryTexture(entry, std::move(created), bytes);
     entry->single_level = false;
@@ -2303,23 +2324,21 @@ bool FillTexture(MirroredTexture* entry, uint8_t* memory_base, const TextureFetc
     }
   }
 
-  // Do not refresh just level zero of a full chain: the sampler would see
-  // stale lower mips. Use a single-level texture until this version's chain
-  // is ready. Another refresh while it is pending can reuse it in place.
+  // Like the original renderer, defer only the initial upload. A refresh
+  // must not keep replacing an unfinished job with another level-zero image.
   MipChainSource deferred;
-  deferred.levels = GeneratedMipLevelCount(fetch);
-  const bool generate = deferred.levels > 1;
   RenderTexture* existing =
-      entry->replaced || entry->single_level != generate ? nullptr : entry->texture.get();
+      entry->replaced || entry->single_level ? nullptr : entry->texture.get();
   uint64_t bytes = 0;
-  auto created = DecodeAndUpload(memory_base, fetch, info, existing, bytes, deferred);
+  auto created = DecodeAndUpload(memory_base, fetch, info, existing, bytes,
+                                 entry->texture ? nullptr : &deferred);
   if (!bytes || (!created && !existing))
     return false;
   if (created)
     ReplaceEntryTexture(entry, std::move(created), bytes);
   entry->replaced = false;
-  entry->single_level = generate;
-  if (generate)
+  entry->single_level = deferred.levels > 1;
+  if (entry->single_level)
     QueueMipChain(entry, fetch, info, std::move(deferred));
   entry->replacement_hash = hash;
   if (replacement != nullptr && hash != 0 && REXCVAR_GET(texture_dump_enabled) &&

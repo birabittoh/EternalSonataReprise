@@ -33,15 +33,12 @@
 #include "guest_main_thread.h"
 #include "guest_profiler.h"
 #include "native_renderer_profile.h"
-#include "present_pacing.h"
 #include "touch_input_driver.h"
 
 // frame_rate cvar: "30" / "60" / "adaptive" / "unlocked". Defined (and
 // persisted) in settings.cpp; declared here so the frame-driver hook can read it
 // cheaply.
 REXCVAR_DECLARE(std::string, frame_rate);
-REXCVAR_DEFINE_BOOL(native_present_pacing, true, "Eternal Sonata",
-                    "Pace fixed 60 FPS just before DXGI Present on D3D12 with VSync off.");
 REXCVAR_DECLARE(std::string, fast_forward_button);
 REXCVAR_DECLARE(double, fast_forward_max_speed);
 REXCVAR_DECLARE(bool, frame_debug);
@@ -562,12 +559,10 @@ bool TurboHeld() {
 // deadline, so the achieved rate matches the rate declared to the sim above.
 // Sleeps to ~1.5 ms short of the deadline (Windows timer granularity is coarse
 // and nothing in the SDK raises it), then spins for the remainder.
-std::chrono::steady_clock::time_point LimitFrame(double fps, bool pace_swap = false,
-                                                bool timed = false) {
+void LimitFrame(double fps) {
   using clock = std::chrono::steady_clock;
   static clock::time_point next_deadline{};
   static clock::time_point wait_end{};
-  static bool last_paced_swap = false;
 
   const auto now = clock::now();
 
@@ -582,29 +577,25 @@ std::chrono::steady_clock::time_point LimitFrame(double fps, bool pace_swap = fa
     g_frame_work = std::chrono::duration_cast<std::chrono::microseconds>(now - wait_end);
     g_frame_measured = true;
   }
-  const auto previous = wait_end;
   wait_end = now;
 
   if (fps <= 0.0) {
     next_deadline = {};  // Fast-forward: drop any stale deadline.
     g_frame_measured = false;
-    return now;
+    return;
   }
 
   const auto period =
       std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / fps));
 
-  // A missed swap can move the wait back to the guest hook for one frame.
-  // Keep a full interval between waits even if the two paths alternate.
-  if (pace_swap != last_paced_swap && next_deadline != clock::time_point{})
-    next_deadline = previous + period;
-  last_paced_swap = pace_swap;
-
-  // Ignore a first frame or a long stall when estimating sustainable work.
+  // First frame, a rate change, or a long stall (loading screen, alt-tab):
+  // restart the cadence instead of trying to catch up on missed frames. The
+  // frame that spans a stall says nothing about sustainable performance, so
+  // don't let it feed the ladder.
   if (next_deadline == clock::time_point{} || now > next_deadline + period * 4) {
     next_deadline = now + period;
     g_frame_measured = false;
-    return now;
+    return;
   }
 
   {
@@ -616,20 +607,8 @@ std::chrono::steady_clock::time_point LimitFrame(double fps, bool pace_swap = fa
     if (slack > kSpinMargin) {
       PreciseSleep(slack - kSpinMargin);
     }
-#ifdef _WIN32
-    // Yielding to another runnable thread right at a deadline can turn a
-    // nearly on-time swap into a late one. Bound the non-yielding tail.
-    if (pace_swap) {
-      const auto tail = next_deadline - std::chrono::microseconds(200);
-      while (clock::now() < tail)
-        std::this_thread::yield();
-      while (clock::now() < next_deadline)
-        YieldProcessor();
-    } else
-#endif
-    {
-      while (clock::now() < next_deadline)
-        std::this_thread::yield();
+    while (clock::now() < next_deadline) {
+      std::this_thread::yield();
     }
   }
 
@@ -643,8 +622,10 @@ std::chrono::steady_clock::time_point LimitFrame(double fps, bool pace_swap = fa
   // burst is not.
   const auto after = clock::now();
   wait_end = after;  // The next frame's work is measured from here.
-  next_deadline = eternalsonata::NextFrameDeadline(next_deadline, after, period, pace_swap, timed);
-  return next_deadline - period;
+  next_deadline += period;
+  if (next_deadline <= after) {
+    next_deadline = after + period;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1641,21 +1622,12 @@ REX_HOOK_RAW(sub_8210AAD8) {
   // The guest's own present, timed so the profiler can separate it from
   // everything the guest did before reaching here. Both halves are guest CPU
   // work; the split only says which half to go looking in.
-  bool paced_at_swap = false;
-  {
-    // Keep the guest's fixed simulation step. Only move the existing wait,
-    // and only when a matching native present actually takes place.
-    const bool can_pace = !turbo && !vsynced && fps == 60 &&
-                          REXCVAR_GET(frame_rate) == "60" && REXCVAR_GET(native_present_pacing);
-    eternalsonata::ScopedPresentPacer pacer(
-        can_pace ? +[](bool timed) { return LimitFrame(60.0, true, timed); } : nullptr);
-    const auto start = std::chrono::steady_clock::now();
-    __imp__sub_8210AAD8(ctx, base);
-    const auto work = std::chrono::steady_clock::now() - start - pacer.elapsed();
-    paced_at_swap = pacer.consumed();
-    eternalsonata::GuestProfilerNotePresent(
-        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(work).count()));
-  }
+  const auto present_start = std::chrono::steady_clock::now();
+  __imp__sub_8210AAD8(ctx, base);
+  eternalsonata::GuestProfilerNotePresent(uint64_t(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                           present_start)
+          .count()));
   eternalsonata::GuestProfilerFrameBoundary();
 
   // Debug tools queue guest calls that are only safe on this thread; see
@@ -1668,7 +1640,7 @@ REX_HOOK_RAW(sub_8210AAD8) {
   eternalsonata::AimInputTick();
   eternalsonata_hooks::OptionsTick();
 
-  // Pace here if the swap did not already take the wait. Passing 0 while
+  // Pace after the present, so the wait covers the whole frame. Passing 0 while
   // fast-forwarding skips the wait entirely; LimitFrame also drops its stale
   // deadline and flags the frame unmeasured, so unpaced frames can't be read as
   // headroom and talk the ladder into stepping up. A capped fast forward paces
@@ -1678,7 +1650,7 @@ REX_HOOK_RAW(sub_8210AAD8) {
     const double max_speed = REXCVAR_GET(fast_forward_max_speed);
     LimitFrame(max_speed > 0.0 ? (fps ? fps : g_guest_rate) * max_speed : 0.0);
     g_frame_measured = false;  // Turbo frames say nothing about the normal rate.
-  } else if (!paced_at_swap) {
+  } else {
     LimitFrame(fps ? double(fps) : kWallCeilingFps);
   }
   if (wall) {

@@ -97,12 +97,6 @@ class ProfileZone {
         active_(g_profile_zones_enabled.load(std::memory_order_relaxed)),
         start_(active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
 
-  // Keep deliberate idle time out of an enclosing work zone.
-  void Exclude(std::chrono::steady_clock::duration idle) {
-    if (active_)
-      start_ += idle;
-  }
-
   ~ProfileZone() {
     if (!active_)
       return;
