@@ -44,6 +44,9 @@ uint32_t NativeRenderMsaaSamples();
 // Live.
 bool NativeRenderFxaa();
 
+// Whether the outline pass draws outlines around 3D models (ps_101). Live.
+bool NativeRenderOutlines();
+
 // Whether DXT textures the game ships without mips get a chain built at
 // upload. Live; textures cached under the other setting age out.
 bool NativeRenderGeneratedMips();

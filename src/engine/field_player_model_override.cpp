@@ -513,11 +513,6 @@ REX_HOOK_RAW(sub_820F9EC8) {
       eternalsonata::GetWarpPending() = false;
       const uint32_t encoded_dword = eternalsonata::GetWarpEncodedDword();
       REX_STORE_U32(0x8243C230u, encoded_dword);
-      // Spawn position; the game takes it from dword_82081BC8[area].
-      REX_STORE_U8(0x8243CB69u, 0x00);
-      REX_STORE_U8(0x8243CB6Au, 0x00);
-      REX_STORE_U8(0x8243CB6Bu, 0x00);
-      REX_STORE_U8(0x8243CB6Cu, 0x00);
       ApplyUnisonWarp(encoded_dword, eternalsonata::GetWarpNode(), base);
       REX_STORE_U8(0x8243C368u, 1u);
     }
