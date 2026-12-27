@@ -57,6 +57,9 @@ constexpr bool kDefaultFxaa = true;
 #endif
 bool g_render_fxaa = kDefaultFxaa;
 
+// Storage behind `render_outlines`.
+bool g_render_outlines = true;
+
 // Storage behind `render_generated_mips`.
 bool g_render_generated_mips = true;
 
@@ -92,6 +95,8 @@ float NativeRenderScaleAtBoot() {
 bool NativeRenderPixelatedScaling() { return g_render_pixelated_scaling; }
 
 bool NativeRenderFxaa() { return g_render_fxaa; }
+
+bool NativeRenderOutlines() { return g_render_outlines; }
 
 bool NativeRenderGeneratedMips() { return g_render_generated_mips; }
 
@@ -216,6 +221,21 @@ void RegisterNativeRendererCvars() {
   fxaa.lifecycle = rex::cvar::Lifecycle::kHotReload;
   fxaa.default_value = kDefaultFxaa ? "true" : "false";
   rex::cvar::RegisterFlag(std::move(fxaa));
+
+  rex::cvar::FlagEntry outlines;
+  outlines.name = "render_outlines";
+  outlines.type = rex::cvar::FlagType::Boolean;
+  outlines.category = "GPU";
+  outlines.description = "Draws outlines around 3D models";
+  outlines.setter = [](std::string_view value) {
+    g_render_outlines = value == "true" || value == "1" || value == "yes";
+    return true;
+  };
+  outlines.getter = []() { return std::string(g_render_outlines ? "true" : "false"); };
+  outlines.command_callback = [](std::string_view) {};
+  outlines.lifecycle = rex::cvar::Lifecycle::kHotReload;
+  outlines.default_value = "true";
+  rex::cvar::RegisterFlag(std::move(outlines));
 
   rex::cvar::FlagEntry mips;
   mips.name = "render_generated_mips";

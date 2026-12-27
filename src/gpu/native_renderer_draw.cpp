@@ -175,6 +175,7 @@ enum DropReason {
   kDropVertexFormat,
   kDropIndicesMissing,
   kDropShaderDisabled,
+  kDropOutlinesDisabled,
   kDropSampleMismatch,
   kDropIndexedPointList,
   kDropCount,
@@ -190,6 +191,7 @@ constexpr const char* kDropNames[kDropCount] = {
     "a declaration element is in a format the upload path cannot byte swap",
     "an indexed draw with no index buffer bound",
     "a bound shader is switched off in the shader debugger",
+    "the outlines setting is off",
     "the pipeline was built for another sample count than the target has",
     "an indexed point list, which the instanced sprite expansion cannot draw",
 };
@@ -2091,6 +2093,9 @@ void LayerProbeEndFrame() {
 // marked active (and timed, while the overlay has profiling on). Both live out
 // here rather than inside the recording below so that a dropped draw still
 // counts as a request and a shader is only marked active when it really drew.
+// ps_101 (id 0x165 with the pixel bit) is the outline pass around 3D models.
+constexpr int kOutlinePixelShaderSlot = 0x65;
+
 bool IssueGuestDraw(const GuestDrawCall& call) {
   ProfileZone zone(kPhaseDraw);
   ++g_draws_requested;
@@ -2100,6 +2105,10 @@ bool IssueGuestDraw(const GuestDrawCall& call) {
     GuestPipelineShaderSlots(call.pipeline, &vertex_slot, &pixel_slot);
   if (GuestShaderDrawDisabled(vertex_slot, pixel_slot)) {
     Drop(kDropShaderDisabled, "toggled off in the F2 shader debugger");
+    return false;
+  }
+  if (!NativeRenderOutlines() && pixel_slot == kOutlinePixelShaderSlot) {
+    Drop(kDropOutlinesDisabled, "render_outlines is off");
     return false;
   }
 

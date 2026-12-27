@@ -569,6 +569,7 @@ constexpr LocalizedLabel kLabelGamma = {"gamma"};
 constexpr LocalizedLabel kLabelAnisotropy = {"anisotropy"};
 constexpr LocalizedLabel kLabelMsaa = {"msaa"};
 constexpr LocalizedLabel kLabelFxaa = {"fxaa"};
+constexpr LocalizedLabel kLabelOutlines = {"outlines"};
 constexpr LocalizedLabel kLabelFullscreen = {"fullscreen"};
 constexpr LocalizedLabel kLabelGeneratedMips = {"generated_mips"};
 constexpr LocalizedLabel kLabelVsync = {"vsync"};
@@ -1205,6 +1206,7 @@ RowStore& Rows() {
     MakeChoiceSliderRow(add(kPageGraphics), kLabelMsaa, "render_msaa", {"1", "2", "4", "8"},
                         {"", "2x", "4x", "8x"});
     MakeBoolCvarRow(add(kPageGraphics), kLabelFxaa, "render_fxaa");
+    MakeBoolCvarRow(add(kPageGraphics), kLabelOutlines, "render_outlines");
     MakeBoolCvarRow(add(kPageGraphics), kLabelGeneratedMips, "render_generated_mips");
 
     // Page 4, display: how the picture reaches the screen.
