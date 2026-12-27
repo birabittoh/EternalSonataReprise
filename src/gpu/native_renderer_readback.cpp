@@ -26,6 +26,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include "texture_guest_pages.h"
 #endif
 
 // Whether this platform can answer a guest read of a resolve destination with a
@@ -257,13 +258,12 @@ struct Destination {
   bool layout_reported = false;
 };
 
-// How often an armed destination is taken apart and set up again even though
-// nothing about it appears to have changed.
+// How often to revalidate an armed destination whose layout hasn't changed.
 //
 // Arming is not free: a VirtualProtect over a 720p destination covers 920
 // pages. An armed destination that is still described the same way and backed
 // by the same buffer stays armed rather than being disarmed and rearmed, which
-// makes the steady state free of system calls. The periodic rebuild catches the
+// makes the steady state free of system calls. The periodic check catches the
 // guest unmapping or recommitting the memory underneath, which the skipped path
 // would never look at again.
 constexpr uint64_t kRearmPeriod = 64;
@@ -501,6 +501,10 @@ uint64_t ExtentBytes(const TextureFetch& fetch, uint32_t texel_bytes) {
 // anything is armed, so it never sees our own PAGE_NOACCESS.
 bool RangeWritable(const uint8_t* start, uint64_t bytes) {
 #ifdef _WIN32
+  // The first resolve after a load can also sit inside a huge mapping.
+  // Check the exact resident pages first. Cold ranges take the usual walk.
+  if (texture_pages::ResidentAccess<true>(start, bytes))
+    return true;
   const uint8_t* cursor = start;
   const uint8_t* end = start + bytes;
   while (cursor < end) {
@@ -509,9 +513,7 @@ bool RangeWritable(const uint8_t* start, uint64_t bytes) {
       return false;
     if (info.State != MEM_COMMIT)
       return false;
-    const DWORD writable =
-        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if ((info.Protect & writable) == 0 || (info.Protect & PAGE_GUARD) != 0)
+    if (!texture_pages::Writable(info.Protect))
       return false;
     cursor = static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize;
   }
@@ -968,6 +970,30 @@ void Arm(Destination& destination) {
 #endif
 }
 
+#if defined(_WIN32) && defined(ETERNALSONATA_READBACK_PAGE_TRAP)
+// Arm records ranges in aperture order. Recheck the entire protected extent
+// and look for newly writable aliases before reusing a watch. Any change goes
+// through the normal disarm, aperture selection and protection path.
+bool ReadbackWatchesIntact(const Destination& destination) {
+  const uint32_t offset = GuestOffset(destination.fetch);
+  uint32_t index = 0;
+  bool guest_covered = false;
+  for (uint32_t aperture : kApertures) {
+    const uint8_t* start = destination.memory_base + (aperture | offset);
+    if (index < destination.range_count && destination.ranges[index].start == start) {
+      const auto& range = destination.ranges[index++];
+      if (!range.armed || range.bytes != destination.extent ||
+          !texture_pages::WatchIntact(range.page_base, range.page_bytes))
+        return false;
+      guest_covered |= destination.guest == start;
+    } else if (RangeWritable(start, destination.extent)) {
+      return false;
+    }
+  }
+  return guest_covered && index == destination.range_count;
+}
+#endif
+
 #ifdef ETERNALSONATA_READBACK_PAGE_TRAP
 // The platform-independent half of the fault: everything from "is this address
 // one of ours" to "guest memory now holds the pixels". Returns true if the
@@ -1301,7 +1327,7 @@ void ReadbackPublish(uint8_t* memory_base, const TextureFetch& dest, const uint8
 
   // Nothing has changed and the pages are still armed, so the arming from the
   // previous frame is still the right one and still points at the right buffer.
-  // Rebuilt every so often anyway; see kRearmPeriod.
+  // Revalidated every so often anyway; see kRearmPeriod.
   // First resolve only: the water simulation's 64x64 pair resolves every frame.
   // The last-resolved frame is on the per-destination summary line instead.
   if (dest.width <= 512 && destination->publishes == 0) {
@@ -1334,9 +1360,15 @@ void ReadbackPublish(uint8_t* memory_base, const TextureFetch& dest, const uint8
   }
   if (frame > g_now)
     g_now = frame;
-  if (mode == Mode::kAuto && (destination->publishes % kRearmPeriod) != 0 &&
+  if (mode == Mode::kAuto && destination->memory_base == memory_base &&
+      destination->pixel_rows == pixel_rows &&
       SameAsArmed(*destination, dest, pixels, row_bytes)) {
-    return;
+    if ((destination->publishes % kRearmPeriod) != 0)
+      return;
+#if defined(_WIN32) && defined(ETERNALSONATA_READBACK_PAGE_TRAP)
+    if (ReadbackWatchesIntact(*destination))
+      return;
+#endif
   }
 
   // Before anything is measured or looked up: the arming from the previous

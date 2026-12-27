@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <future>
 #include <memory>
 #include <string>
 #include <atomic>
@@ -45,6 +46,9 @@
 
 #include <renderdoc_app.h>
 #endif
+
+REXCVAR_DEFINE_BOOL(native_target_reserve, false, "Eternal Sonata",
+                    "Prepare common single-sample D3D12 scene targets while the title is up.");
 
 namespace eternalsonata {
 namespace {
@@ -357,6 +361,90 @@ uint64_t g_extent_rebuilds = 0;
 // chain exists on the cvar's own scale.
 uint32_t g_render_extent_width = 0;
 uint32_t g_render_extent_height = 0;
+
+// A few render targets are first requested in a single burst on entering
+// the field or a fight. Keep their normal committed allocations and create
+// only unused objects here. After a target is handed out, its lifetime and
+// fence-based retirement are exactly the same as for a synchronous creation.
+struct SpareTarget {
+  uint32_t width, height;
+  RenderFormat format;
+  std::unique_ptr<RenderTexture> texture;
+};
+using TargetList = std::vector<SpareTarget>;
+std::future<TargetList> g_preparing_targets;
+TargetList g_spare_targets;
+
+void StartTargetReserve() {
+  if (!REXCVAR_GET(native_target_reserve) || !PlumeTexturePool() ||
+      NativeRenderMsaaSamples() != 1 || !g_render_extent_width || !g_render_extent_height)
+    return;
+  RenderDevice* device = PlumeDevice();
+  if (!device || device->getDescription().dedicatedVideoMemory < (6ull << 30))
+    return;
+  // D3D12 creates resources concurrently. No guest objects, descriptors
+  // from the frame cache, command lists or mutable settings cross threads.
+  auto prepare = [device, w = g_render_extent_width, h = g_render_extent_height] {
+    TargetList result;
+    // Bound the estimate including 64 KiB rounding. A larger mode may
+    // only get a subset. The common transition images take priority.
+    uint64_t remaining = device->getDescription().dedicatedVideoMemory >= (8ull << 30)
+                             ? 128ull << 20
+                             : 64ull << 20;
+    auto add = [&](uint32_t width, uint32_t height, bool depth, unsigned count) {
+      const uint64_t bytes = uint64_t(width) * height * (depth ? 8 : 4);
+      const uint64_t estimate = (bytes + 65535) & ~65535ull;
+      const auto desc = depth ? RenderTextureDesc::DepthTarget(width, height, kDepthFormat)
+                              : RenderTextureDesc::ColorTarget(width, height, kColorFormat);
+      while (count-- && estimate <= remaining) {
+        auto texture = device->createTexture(desc);
+        if (!texture)
+          break;
+        result.push_back({width, height, desc.format, std::move(texture)});
+        remaining -= estimate;
+      }
+    };
+    // The transition uses several half-size 720p surfaces and the field
+    // uses a square colour/depth pass scaled with the world resolution.
+    add(320, 160, false, 4);
+    add(640, 360, false, 11);
+    add(1280, 720, false, 4);
+    add(w, h, false, 2);
+    add(h, h, false, 2);
+    add(h, h, true, 1);
+    add(w, h, false, 3);
+    return result;
+  };
+  try {
+    g_preparing_targets = std::async(std::launch::async, prepare);
+  } catch (const std::system_error&) {
+    // The ordinary allocation path needs no worker.
+  }
+}
+
+std::unique_ptr<RenderTexture> CreateFrameTarget(RenderDevice* device, uint32_t width,
+                                                  uint32_t height, RenderFormat format,
+                                                  uint32_t samples = 1) {
+  if (samples == 1) {
+    if (g_preparing_targets.valid() &&
+        g_preparing_targets.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      try {
+        g_spare_targets = g_preparing_targets.get();
+      } catch (const std::exception&) {
+        g_spare_targets.clear();
+      }
+    }
+    for (auto& target : g_spare_targets) {
+      if (target.texture && target.width == width && target.height == height &&
+          target.format == format)
+        return std::move(target.texture);
+    }
+  }
+  const RenderMultisampling ms(samples);
+  return device->createTexture(format == kDepthFormat
+                                   ? RenderTextureDesc::DepthTarget(width, height, format, ms)
+                                   : RenderTextureDesc::ColorTarget(width, height, format, ms));
+}
 uint64_t g_extent_generation = 0;
 
 // The same, for the composite layer: the window's own size, with no render scale
@@ -904,7 +992,7 @@ bool FxaaInPlace(RenderCommandList* commands, RenderTexture* image, RenderTextur
       RetireBatch().textures.push_back(std::move(scratch->texture));
     scratch->width = scratch->height = 0;
     scratch->texture =
-        device->createTexture(RenderTextureDesc::ColorTarget(width, height, kColorFormat));
+        CreateFrameTarget(device, width, height, kColorFormat);
     scratch->layout = RenderTextureLayout::UNKNOWN;
     if (!scratch->texture) {
       ++g_fxaa_failed;
@@ -1608,12 +1696,8 @@ GuestTarget* AcquireTarget(const Surface& surface, bool depth, GuestLayer layer)
   target->window_sized = window_sized;
   target->resolution = is_resolution;
 
-  const RenderMultisampling multisampling(samples);
-  target->texture =
-      depth ? device->createTexture(RenderTextureDesc::DepthTarget(host_width, host_height,
-                                                                   kDepthFormat, multisampling))
-            : device->createTexture(RenderTextureDesc::ColorTarget(host_width, host_height,
-                                                                   kColorFormat, multisampling));
+  target->texture = CreateFrameTarget(device, host_width, host_height,
+                                      depth ? kDepthFormat : kColorFormat, samples);
   if (!target->texture)
     return nullptr;
 
@@ -2257,8 +2341,8 @@ void FrameResolve(uint32_t source, uint8_t* memory_base, const TextureFetch& des
     // later draw needs to sample it, and depth is now resolved by a draw that
     // renders into it (see DepthResolveDraw). Depth keeps its R32_FLOAT view of
     // the depth plane's bits, which is what the guest reads back.
-    created->texture = device->createTexture(RenderTextureDesc::ColorTarget(
-        image_width, image_height, is_depth ? RenderFormat::R32_FLOAT : kColorFormat));
+    created->texture = CreateFrameTarget(device, image_width, image_height,
+                                         is_depth ? RenderFormat::R32_FLOAT : kColorFormat);
     if (created->texture) {
       REXLOG_DEBUG("native_renderer: resolve destination 0x{:08X} is {}x{} (host {}x{})",
                   dest_address, dest_width, dest_height, image_width, image_height);
@@ -2297,8 +2381,8 @@ void FrameResolve(uint32_t source, uint8_t* memory_base, const TextureFetch& des
         resized ? want_width : std::max(want_width, destination->image_width);
     const uint32_t image_height =
         resized ? want_height : std::max(want_height, destination->image_height);
-    auto rebuilt = rebuild_device->createTexture(RenderTextureDesc::ColorTarget(
-        image_width, image_height, is_depth ? RenderFormat::R32_FLOAT : kColorFormat));
+    auto rebuilt = CreateFrameTarget(rebuild_device, image_width, image_height,
+                                     is_depth ? RenderFormat::R32_FLOAT : kColorFormat);
     if (!rebuilt) {
       ++g_resolves_dropped;
       return;
@@ -3668,6 +3752,8 @@ bool FramePreparePresent(RenderCommandList* commands) {
     }
   } layer_frame_end;
   ++g_frame;
+  if (g_frame == 60)
+    StartTargetReserve();
   ReadbackSettle(g_frame);
   ResolvedTexture* source = g_present_texture;
   PollCaptureKey();
@@ -3834,6 +3920,11 @@ RenderFormat FrameColorFormat() { return kColorFormat; }
 RenderFormat FrameDepthFormat() { return kDepthFormat; }
 
 void ShutdownFrameTargets() {
+  // Release the worker's references while the device is still alive.
+  if (g_preparing_targets.valid())
+    g_preparing_targets.wait();
+  g_preparing_targets = {};
+  g_spare_targets.clear();
   // Before the buffers go: the readback layer holds pointers into them and has
   // guest pages protected on their behalf, and leaving those protected would
   // fault the guest on memory nothing is watching any more.

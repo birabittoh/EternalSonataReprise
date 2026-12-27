@@ -41,8 +41,13 @@
 #include "native_renderer_plume.h"
 #include "native_renderer_plume_internal.h"
 #include "native_renderer_profile.h"
+#include "texture_guest_pages.h"
+#include "texture_layout.h"
+#include "texture_upload_arena.h"
 
 REXCVAR_DECLARE(int32_t, native_texture_budget_mb);
+REXCVAR_DEFINE_BOOL(native_upload_pages, true, "Eternal Sonata",
+                    "Reuse D3D12 upload pages and reserve texture and upload heaps at startup.");
 
 namespace eternalsonata {
 namespace {
@@ -54,7 +59,7 @@ std::atomic<bool> g_texture_generated_mips{true};
 using namespace plume;
 
 // D3D12 wants a placed footprint's rows 256 byte aligned and its offset 512
-// byte aligned. Each upload gets a buffer of its own, so only the first bites.
+// byte aligned. The upload arena aligns each texture and we align each mip.
 constexpr uint32_t kUploadRowAlignment = 256;
 
 // A bound on what will be believed out of a fetch constant. The decode is
@@ -64,6 +69,20 @@ constexpr uint32_t kUploadRowAlignment = 256;
 // observed to bind is 1280x720.
 constexpr uint32_t kMaxTextureExtent = 4096;
 constexpr uint64_t kMaxTextureBytes = 64ull * 1024 * 1024;
+
+// CPU scratch only. Reuse the allocation once the bytes have been copied
+// into the fence-owned upload memory. Generated mip jobs take ownership of
+// their own vectors and never reference this storage. With 13 levels for
+// 4096x4096, the total retained capacity is below 6 MiB.
+constexpr size_t kScratchLevels = 13;
+static_assert(kMaxTextureExtent == (1u << (kScratchLevels - 1)));
+std::vector<uint8_t> g_level_scratch[kScratchLevels];
+
+void RecycleLevel(size_t mip, std::vector<uint8_t>& data) {
+  const size_t limit = (4u << 20) >> (2 * std::min<size_t>(mip, 3));
+  if (data.capacity() <= limit && mip < kScratchLevels)
+    g_level_scratch[mip] = std::move(data);
+}
 
 uint32_t AlignUp(uint32_t value, uint32_t alignment) {
   return (value + alignment - 1) / alignment * alignment;
@@ -94,21 +113,7 @@ uint64_t GuestRangeReadableBytes(const uint8_t* start, uint64_t bytes) {
   if (start == nullptr || bytes == 0)
     return 0;
 #ifdef _WIN32
-  const uint8_t* cursor = start;
-  const uint8_t* end = start + bytes;
-  while (cursor < end) {
-    MEMORY_BASIC_INFORMATION info = {};
-    if (VirtualQuery(cursor, &info, sizeof(info)) == 0)
-      break;
-    if (info.State != MEM_COMMIT)
-      break;
-    const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if ((info.Protect & readable) == 0 || (info.Protect & PAGE_GUARD) != 0)
-      break;
-    cursor = static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize;
-  }
-  return cursor > end ? bytes : uint64_t(cursor - start);
+  return texture_pages::ReadableBytes(start, bytes);
 #else
   const uint8_t* cursor = start;
   const uint8_t* end = start + bytes;
@@ -161,6 +166,20 @@ const uint8_t* GuestPhysicalPointer(uint8_t* memory_base, uint32_t physical_addr
                                     uint64_t bytes, bool* readable = nullptr) {
   ProfileZone zone(kPhaseGuestPointer);
   const uint32_t offset = physical_address & 0x1FFFFFFFu;
+#ifdef _WIN32
+  // The game streams areas through the E view. Those pages can already be
+  // resident while a read through their A alias would fault them all in
+  // again. Only use the direct Windows alias for a complete, readable span.
+  // Uncertain, partial or cold views still take the ordinary aperture walk.
+  if (kEApertureShift == 0 && bytes <= 0x20000000u - offset) {
+    const uint8_t* streamed = memory_base + (0xE0000000u | offset);
+    if (texture_pages::ResidentAccess(streamed, bytes)) {
+      if (readable != nullptr)
+        *readable = true;
+      return streamed;
+    }
+  }
+#endif
   const uint8_t* first = nullptr;
   for (uint32_t aperture : {0xA0000000u, 0xC0000000u, 0xE0000000u}) {
     const uint32_t shifted = aperture == 0xE0000000u ? offset - kEApertureShift : offset;
@@ -327,36 +346,6 @@ void EndianSwapUnit(uint8_t* data, uint32_t bytes, uint32_t endianness) {
     default:  // k_none
       break;
   }
-}
-
-// ---------------------------------------------------------------------------
-// Tiling
-//
-// The Xenos 2D tiled address, in units of one addressable block. Transcribed
-// from xenia's texture_util.cc and cross-checked against eternal-sonata-studio's
-// Ntx2Parser, which carries the same two functions and was validated against
-// this title's own textures.
-
-uint32_t TiledCombine(uint32_t oib, uint32_t bank, uint32_t pipe, uint32_t y_lsb) {
-  return (y_lsb << 4) | (pipe << 6) | (bank << 11) | (oib & 0xF) | (((oib >> 4) & 1) << 5) |
-         (((oib >> 5) & 7) << 8) | ((oib >> 8) << 12);
-}
-
-uint32_t TiledBlockOffset(uint32_t bx, uint32_t by, uint32_t pitch_macro_tiles,
-                          uint32_t block_bytes_log2) {
-  const uint32_t outer = ((by >> 5) * pitch_macro_tiles + (bx >> 5)) << 6;
-  const uint32_t inner = (((by >> 1) & 7) << 3) | (bx & 7);
-  const uint32_t oib = (outer | inner) << block_bytes_log2;
-  const uint32_t bank = (by >> 4) & 1;
-  const uint32_t pipe = ((bx >> 3) & 3) ^ (((by >> 3) & 1) << 1);
-  return TiledCombine(oib, bank, pipe, by & 1);
-}
-
-uint32_t Log2Exact(uint32_t value) {
-  uint32_t bits = 0;
-  while ((1u << bits) < value)
-    ++bits;
-  return bits;
 }
 
 // ---------------------------------------------------------------------------
@@ -722,9 +711,19 @@ uint64_t MipLevelStride(const TextureFetch& level, const FormatInfo& info) {
   return AlignUp(uint32_t(row_bytes * rows), 4096);
 }
 
-// The packed tail is one 32x32 block tile at the level's pitch.
-uint64_t PackedTailBytes(const TextureFetch& level, const FormatInfo& info) {
-  return uint64_t(level.pitch / info.block) * info.block_bytes * 32;
+// The tail occupies at least one tile. A long, narrow texture can place a
+// later mip outside the first 32 rows (e.g. mip 3 of an 8x256 BC1 texture
+// starts at block row 32). Both the watch and the read must cover that mip.
+uint64_t PackedTailBytes(const TextureFetch& level, const FormatInfo& info,
+                         uint32_t x, uint32_t y) {
+  const uint32_t pitch = level.pitch / info.block;
+  const uint32_t width = (level.width + info.block - 1) / info.block;
+  const uint32_t height = (level.height + info.block - 1) / info.block;
+  const uint64_t first_tile = uint64_t(pitch) * 32;
+  const uint64_t end = level.tiled
+      ? uint64_t(AlignUp(y + height, 32) - 32) * pitch + uint64_t(AlignUp(x + width, 32)) * 32
+      : uint64_t(y + height - 1) * pitch + x + width;
+  return std::max(first_tile, end) * info.block_bytes;
 }
 
 bool PackedMipOffset(uint32_t width, uint32_t height, uint32_t block, uint32_t mip,
@@ -807,7 +806,7 @@ std::vector<TextureSourceRange> TextureSourceRanges(const TextureFetch& fetch,
     uint32_t x = 0, y = 0;
     if (fetch.packed_mips &&
         PackedMipOffset(pow2_width, pow2_height, info.block, mip, x, y)) {
-      mip_bytes = std::max(mip_bytes, mip_offset + PackedTailBytes(level_fetch, info));
+      mip_bytes = std::max(mip_bytes, mip_offset + PackedTailBytes(level_fetch, info, x, y));
     } else {
       mip_bytes = std::max(mip_bytes, mip_offset + SourceExtentBytes(level_fetch, info));
       mip_offset += MipLevelStride(level_fetch, info);
@@ -848,42 +847,17 @@ uint64_t HashSource(const uint8_t* source, uint64_t bytes) {
   ProfileZone zone(kPhaseTextureHash);
   g_hash_bytes += bytes;
 
-  // Four independent FNV-1a lanes rather than one. A single accumulator makes
-  // every multiply wait for the previous one, which is the whole cost of the
-  // loop; four lanes fill that latency and cost nothing in collision terms,
-  // since they are folded together at the end. This is what makes hashing the
-  // full extent affordable enough to do at all.
-  constexpr uint64_t kPrime = 1099511628211ull;
-  uint64_t lanes[4] = {1469598103934665603ull, 1469598103934665603ull ^ bytes,
-                       1469598103934665603ull, 1469598103934665603ull ^ (bytes << 17)};
-
-  uint64_t offset = 0;
-  for (; offset + 32 <= bytes; offset += 32) {
-    uint64_t chunk[4];
-    std::memcpy(chunk, source + offset, sizeof(chunk));
-    for (uint32_t i = 0; i < 4; ++i) {
-      lanes[i] ^= chunk[i];
-      lanes[i] *= kPrime;
-    }
-  }
-
-  uint64_t hash = bytes;
-  for (uint32_t i = 0; i < 4; ++i) {
-    hash ^= lanes[i];
-    hash *= kPrime;
-  }
-  for (; offset < bytes; ++offset) {
-    hash ^= source[offset];
-    hash *= kPrime;
-  }
-  return hash;
+  // These fingerprints are private to this run. Use the SDK's optimized
+  // full-span hash, as in the texture replacement path. No sampling.
+  return rex::graphics::TextureReplacement::HashGuestData(source, size_t(bytes));
 }
 
 // Read the texels out of guest memory into `out`, laid out linearly at
 // `dest_row_bytes` per row of blocks, untiling and byte swapping on the way.
 // False when the source would be read out of bounds, which is the check on the
 // extent and pitch the fetch constant claims.
-bool ReadTexels(const uint8_t* source, const TextureFetch& fetch, const FormatInfo& info,
+bool ReadTexels(uint8_t* memory_base, uint32_t address, const TextureFetch& fetch,
+                const FormatInfo& info,
                 uint32_t dest_row_bytes, std::vector<uint8_t>& out, uint32_t origin_x = 0,
                 uint32_t origin_y = 0, uint64_t extent_override = 0) {
   const uint32_t width_blocks = (fetch.width + info.block - 1) / info.block;
@@ -896,56 +870,43 @@ bool ReadTexels(const uint8_t* source, const TextureFetch& fetch, const FormatIn
   const uint32_t pitch_texels = fetch.pitch > fetch.width ? fetch.pitch : fetch.width;
   const uint32_t pitch_blocks = (pitch_texels + info.block - 1) / info.block;
 
+  const uint64_t source_bytes = extent_override ? extent_override : SourceExtentBytes(fetch, info);
+  if (!source_bytes || source_bytes > kMaxTextureBytes ||
+      uint64_t(width_blocks) * info.block_bytes > dest_row_bytes) {
+    CountRefusal(g_refused_extent);
+    return false;
+  }
   out.assign(size_t(dest_row_bytes) * height_blocks, 0);
 
-  // Another guest thread can free the source between the readability check and
-  // the copy. Its free takes this lock before revoking the pages.
-  auto lock = rex::thread::global_critical_region::AcquireDirect();
-
-  if (fetch.tiled) {
-    // A macro tile is 32x32 blocks. The hardware pads the pitch up to one, so a
-    // texture narrower than a macro tile still occupies a whole one.
-    const uint32_t pitch_macro_tiles = pitch_blocks / 32 > 1 ? pitch_blocks / 32 : 1;
-    const uint32_t block_bytes_log2 = Log2Exact(info.block_bytes);
-
-    // What the tiled layout can address, which is what bounds the read.
-    const uint64_t source_bytes = extent_override ? extent_override : SourceExtentBytes(fetch, info);
-    if (source_bytes > kMaxTextureBytes) {
-      CountRefusal(g_refused_extent);
-      return false;
-    }
-    if (!GuestRangeReadable(source, source_bytes)) {
+  // Select and validate the aperture under the same lock as the copy. A guest
+  // free takes this lock before revoking pages. Checking before taking it would
+  // require repeating the entire page walk. Swapping private bytes needs no lock.
+  {
+    auto lock = rex::thread::global_critical_region::AcquireDirect();
+    bool readable = false;
+    const uint8_t* source = GuestPhysicalPointer(memory_base, address, source_bytes, &readable);
+    if (!readable) {
       CountRefusal(g_refused_unmapped);
       return false;
     }
-
-    for (uint32_t by = 0; by < height_blocks; ++by) {
-      uint8_t* dest_row = out.data() + size_t(by) * dest_row_bytes;
-      for (uint32_t bx = 0; bx < width_blocks; ++bx) {
-        const uint32_t offset = TiledBlockOffset(bx + origin_x, by + origin_y, pitch_macro_tiles,
-                                                 block_bytes_log2);
-        if (uint64_t(offset) + info.block_bytes > source_bytes)
-          return false;
-        std::memcpy(dest_row + size_t(bx) * info.block_bytes, source + offset, info.block_bytes);
+    if (fetch.tiled) {
+      const uint32_t pitch_macro_tiles = std::max(pitch_blocks / 32, 1u);
+      if (!texture_layout::Untile(source, source_bytes, out.data(), dest_row_bytes, width_blocks,
+                                  height_blocks, pitch_macro_tiles, info.block_bytes, origin_x,
+                                  origin_y))
+        return false;
+    } else {
+      const uint32_t source_row_bytes = pitch_blocks * info.block_bytes;
+      const uint32_t copy_bytes = width_blocks * info.block_bytes;
+      const uint64_t start = uint64_t(origin_y) * source_row_bytes +
+                             uint64_t(origin_x) * info.block_bytes;
+      if (height_blocks && start + uint64_t(height_blocks - 1) * source_row_bytes +
+                               copy_bytes > source_bytes)
+        return false;
+      for (uint32_t by = 0; by < height_blocks; ++by) {
+        std::memcpy(out.data() + size_t(by) * dest_row_bytes,
+                    source + start + size_t(by) * source_row_bytes, copy_bytes);
       }
-    }
-  } else {
-    const uint32_t source_row_bytes = pitch_blocks * info.block_bytes;
-    const uint64_t source_bytes = extent_override ? extent_override : SourceExtentBytes(fetch, info);
-    if (source_bytes > kMaxTextureBytes) {
-      CountRefusal(g_refused_extent);
-      return false;
-    }
-    if (!GuestRangeReadable(source, source_bytes)) {
-      CountRefusal(g_refused_unmapped);
-      return false;
-    }
-
-    const uint32_t copy_bytes = width_blocks * info.block_bytes;
-    for (uint32_t by = 0; by < height_blocks; ++by) {
-      std::memcpy(out.data() + size_t(by) * dest_row_bytes,
-                  source + size_t(by + origin_y) * source_row_bytes +
-                      size_t(origin_x) * info.block_bytes, copy_bytes);
     }
   }
 
@@ -970,20 +931,19 @@ void ExpandRows(const std::vector<uint8_t>& in, uint32_t in_row_bytes, uint32_t 
                 uint32_t height, Expand expand, uint32_t out_row_bytes,
                 std::vector<uint8_t>& out, const TextureFetch& fetch) {
   out.assign(size_t(out_row_bytes) * height, 0);
+  if (expand == Expand::k8_8) {
+    const texture_layout::TwoChannelExpansion convert(fetch.swizzle);
+    for (uint32_t y = 0; y < height; ++y)
+      convert.WriteRow(in.data() + size_t(y) * in_row_bytes,
+                       out.data() + size_t(y) * out_row_bytes, width);
+    return;
+  }
   for (uint32_t y = 0; y < height; ++y) {
     const uint8_t* source = in.data() + size_t(y) * in_row_bytes;
     uint8_t* dest = out.data() + size_t(y) * out_row_bytes;
     for (uint32_t x = 0; x < width; ++x) {
       uint16_t value = 0;
       std::memcpy(&value, source + size_t(x) * 2, 2);
-      if (expand == Expand::k8_8) {
-        const uint8_t r = source[size_t(x) * 2];
-        const uint8_t g = source[size_t(x) * 2 + 1];
-        const uint8_t channels[8] = {r, g, 0, 255, 0, 255, 0, 0};
-        for (uint32_t channel = 0; channel < 4; ++channel)
-          dest[x * 4 + channel] = channels[(fetch.swizzle >> (channel * 3)) & 7u];
-        continue;
-      }
       uint8_t r = 0, g = 0, b = 0, a = 255;
       if (expand == Expand::k5_6_5) {
         const uint32_t r5 = (value >> 11) & 0x1F;
@@ -1326,31 +1286,47 @@ void EncodeBlocks(const std::vector<uint8_t>& image, uint32_t width, uint32_t he
 // order is execution order and every copy still runs before any draw that
 // samples it, exactly as the per-upload wait used to guarantee.
 //
-// The staging buffers cannot be freed at the end of the decode any more, so a
-// submitted batch holds them (and its list) until the frame it was submitted
-// under has retired.
+// Keep the copies and their staging memory alive through the precise slot
+// fence that follows them. A frame index alone is ambiguous across readbacks
+// (multiple submits per frame) and FramePreparePresent advances it before
+// the final batch is flushed.
 constexpr uint64_t kUploadBatchByteLimit = 16ull << 20;
 
 struct UploadBatch {
   std::unique_ptr<RenderCommandList> commands;
-  std::vector<std::unique_ptr<RenderBuffer>> staging;
-  uint64_t frame = 0;
   uint64_t bytes = 0;
 };
 
+using UploadArena = TextureUploadArena<RenderBuffer>;
+UploadArena g_upload_arenas[kFramesInFlight];
 UploadBatch g_upload_batch;
-std::vector<UploadBatch> g_upload_in_flight;
+std::vector<UploadBatch> g_upload_in_flight[kFramesInFlight];
 
-void ReleaseRetiredUploads() {
-  auto done = std::remove_if(g_upload_in_flight.begin(), g_upload_in_flight.end(),
-                             [](const UploadBatch& batch) { return PlumeFrameRetired(batch.frame); });
-  g_upload_in_flight.erase(done, g_upload_in_flight.end());
+// Use the same pool for every kind of sampled texture. Plume owns the
+// pool because the frame layer can outlive a mirror entry on eviction.
+std::unique_ptr<RenderTexture> CreateMirrorTexture(RenderDevice* device,
+                                                   const RenderTextureDesc& desc) {
+  if (auto* pool = PlumeTexturePool())
+    return pool->createTexture(desc);
+  return device->createTexture(desc);
+}
+
+UploadArena::Slice AllocateStaging(RenderDevice* device, uint64_t bytes) {
+  const bool pool = PlumeShaderFormat() == RenderShaderFormat::DXIL &&
+                    REXCVAR_GET(native_upload_pages);
+  return g_upload_arenas[PlumeFrameSlot()].Allocate(bytes, pool, [device, pool](uint64_t size) {
+    const auto desc = RenderBufferDesc::UploadBuffer(size);
+    if (pool) {
+      if (auto* heap = PlumeTextureUploadPool())
+        return heap->createBuffer(desc);
+    }
+    return device->createBuffer(desc);
+  });
 }
 
 // The open batch's list, started on first use.
 RenderCommandList* UploadCommands(RenderCommandQueue* queue) {
   if (!g_upload_batch.commands) {
-    ReleaseRetiredUploads();
     g_upload_batch.commands = queue->createCommandList();
     if (!g_upload_batch.commands)
       return nullptr;
@@ -1367,22 +1343,28 @@ void TextureUploadFlush() {
   RenderCommandQueue* queue = PlumeQueue();
   if (queue == nullptr)
     return;
+  const uint32_t slot = PlumeFrameSlot();
+  g_upload_arenas[slot].Seal();
   g_upload_batch.commands->end();
   const RenderCommandList* submit = g_upload_batch.commands.get();
   queue->executeCommandLists(&submit, 1, nullptr, 0, nullptr, 0, nullptr);
-  g_upload_batch.frame = FrameIndex();
-  g_upload_in_flight.push_back(std::move(g_upload_batch));
+  g_upload_in_flight[slot].push_back(std::move(g_upload_batch));
   g_upload_batch = UploadBatch{};
+}
+
+bool TextureUploadSubmitted(uint32_t slot) {
+  return !g_upload_in_flight[slot].empty();
+}
+
+void TextureUploadRetireSlot(uint32_t slot) {
+  g_upload_in_flight[slot].clear();
+  g_upload_arenas[slot].Retire();
 }
 
 namespace {
 
-// Hand the staging bytes to the open batch and flush it if it has grown past
-// the limit, so a frame that decodes a whole area's worth of textures does not
-// have to keep all of them mapped at once.
-void EndUpload(std::unique_ptr<RenderBuffer> staging, uint64_t bytes) {
+void EndUpload(uint64_t bytes) {
   g_upload_batch.bytes += bytes;
-  g_upload_batch.staging.push_back(std::move(staging));
   if (g_upload_batch.bytes >= kUploadBatchByteLimit)
     TextureUploadFlush();
 }
@@ -1452,68 +1434,53 @@ std::vector<GeneratedLevel> BuildGeneratedLevels(MipChainSource source) {
   return levels;
 }
 
-// Copy `levels` into `existing`, or into a new texture returned in `created`.
+// A completed generated chain replaces its single-level placeholder atomically.
 bool UploadLevels(const std::vector<GeneratedLevel>& levels, uint32_t width, uint32_t height,
-                  RenderFormat format, RenderTexture* existing,
-                  std::unique_ptr<RenderTexture>& created, uint64_t& bytes) {
+                  RenderFormat format, std::unique_ptr<RenderTexture>& created, uint64_t& bytes) {
   RenderDevice* device = PlumeDevice();
   RenderCommandQueue* queue = PlumeQueue();
   if (device == nullptr || queue == nullptr || levels.empty())
     return false;
-  if (existing == nullptr) {
-    created = device->createTexture(
-        RenderTextureDesc::Texture2D(width, height, uint32_t(levels.size()), format));
-    if (!created)
-      return false;
-    existing = created.get();
-  }
+  created = CreateMirrorTexture(device,
+      RenderTextureDesc::Texture2D(width, height, uint32_t(levels.size()), format));
+  if (!created)
+    return false;
   const uint64_t staging_size = levels.back().offset + levels.back().data.size();
-  auto staging = device->createBuffer(RenderBufferDesc::UploadBuffer(staging_size));
-  auto* mapped = staging ? static_cast<uint8_t*>(staging->map()) : nullptr;
+  auto staging = AllocateStaging(device, staging_size);
+  auto* mapped = staging.data;
   if (mapped == nullptr)
     return false;
   for (const GeneratedLevel& level : levels)
     std::memcpy(mapped + level.offset, level.data.data(), level.data.size());
-  staging->unmap();
+  staging.Finish();
   RenderCommandList* upload = UploadCommands(queue);
   if (upload == nullptr)
     return false;
   upload->barriers(RenderBarrierStage::COPY,
-                   RenderTextureBarrier(existing, RenderTextureLayout::COPY_DEST));
+                   RenderTextureBarrier(created.get(), RenderTextureLayout::COPY_DEST));
   for (uint32_t mip = 0; mip < levels.size(); ++mip) {
     const GeneratedLevel& level = levels[mip];
     upload->copyTextureRegion(
-        RenderTextureCopyLocation::Subresource(existing, mip),
-        RenderTextureCopyLocation::PlacedFootprint(staging.get(), format, level.width,
+        RenderTextureCopyLocation::Subresource(created.get(), mip),
+        RenderTextureCopyLocation::PlacedFootprint(staging.buffer, format, level.width,
                                                    level.height, 1, level.row_texels,
-                                                   level.offset));
+                                                   staging.offset + level.offset));
   }
   upload->barriers(RenderBarrierStage::GRAPHICS,
-                   RenderTextureBarrier(existing, RenderTextureLayout::SHADER_READ));
-  EndUpload(std::move(staging), staging_size);
+                   RenderTextureBarrier(created.get(), RenderTextureLayout::SHADER_READ));
+  EndUpload(staging_size);
   bytes = staging_size;
   return true;
 }
 
-// Set by FillTexture around a first fill. A texture that wants a generated chain
-// then uploads level 0 alone and leaves the chain here for the mip worker, so a
-// scene that loads a hundred character textures at once (a battle start) does
-// not run the box filter for all of them in one frame.
-MipChainSource* g_defer_mip_chain = nullptr;
-bool g_deferred_mip_chain = false;
-
-// Decode and upload. `existing` is null on a cache miss, in which case a texture
-// is created; on a refresh it is the texture already in the cache and the texels
-// are copied over it in place. Reusing the object is what makes a refresh safe:
-// the descriptor sets and command lists that already point at it stay valid,
-// where destroying and replacing it would be a use-after-free on whatever is
-// still in flight. It is always the same size and format, because those are part
-// of the cache key.
-// `bytes_out`, when given, receives what the upload wrote, which is the host
-// footprint of the image and so what the cache is charged for holding it.
+// Upload authored levels as-is. For generated chains, both a first bind and a
+// refresh hand off a private copy of level zero after staging it for this frame.
+// An in-place write returns no new texture. A nonzero byte count distinguishes
+// that success from an early failure.
 std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const TextureFetch& fetch,
                                                const FormatInfo& info, RenderTexture* existing,
-                                               uint64_t* bytes_out = nullptr) {
+                                               uint64_t& bytes_out, MipChainSource& deferred) {
+  bytes_out = 0;
   ProfileZone zone(kPhaseTextureUpload);
   HitchTimer hitch(g_hitch.upload_ns, g_hitch.uploads);
 
@@ -1529,9 +1496,12 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
     return nullptr;
 
   const uint32_t mip_levels = MipLevelCount(fetch);
+  if (mip_levels > kScratchLevels)
+    return nullptr;
   if (mip_levels > 1) {
     struct Level { uint32_t width, height, row_width; uint64_t offset; std::vector<uint8_t> data; };
     std::vector<Level> levels;
+    levels.reserve(mip_levels);
     uint64_t mip_offset = 0, staging_size = 0;
     const uint32_t pow2_width = 1u << Log2Ceil(fetch.width);
     const uint32_t pow2_height = 1u << Log2Ceil(fetch.height);
@@ -1552,7 +1522,7 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
         address = (fetch.mip_address ? fetch.mip_address : fetch.raw_base_address) +
                   uint32_t(mip_offset);
         if (fetch.packed_mips && PackedMipOffset(pow2_width, pow2_height, info.block, mip, x, y))
-          extent = PackedTailBytes(level_fetch, info);
+          extent = PackedTailBytes(level_fetch, info, x, y);
         else
           mip_offset += MipLevelStride(level_fetch, info);
       } else {
@@ -1565,8 +1535,8 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
       const uint32_t host_width = mip ? std::max(fetch.width >> mip, 1u) : fetch.width;
       const uint32_t host_height = mip ? std::max(fetch.height >> mip, 1u) : fetch.height;
       Level level{host_width, host_height, row_width,
-                  AlignUp(uint32_t(staging_size), 512), {}};
-      if (!ReadTexels(GuestPhysicalPointer(memory_base, address, extent), level_fetch, info,
+                  AlignUp(uint32_t(staging_size), 512), std::move(g_level_scratch[mip])};
+      if (!ReadTexels(memory_base, address, level_fetch, info,
                       read_row, level.data, x, y, extent))
         return nullptr;
       if (IsBlockExpand(info.expand)) {
@@ -1583,34 +1553,37 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
     }
     std::unique_ptr<RenderTexture> created;
     if (!existing) {
-      created = device->createTexture(RenderTextureDesc::Texture2D(fetch.width, fetch.height,
+      created = CreateMirrorTexture(device, RenderTextureDesc::Texture2D(fetch.width, fetch.height,
                                                                    mip_levels, info.host));
       if (!created) return nullptr;
       existing = created.get();
     }
-    auto staging = device->createBuffer(RenderBufferDesc::UploadBuffer(staging_size));
-    if (!staging) return nullptr;
-    auto* mapped = static_cast<uint8_t*>(staging->map());
+    auto staging = AllocateStaging(device, staging_size);
+    auto* mapped = staging.data;
     if (!mapped) return nullptr;
-    for (const Level& level : levels)
+    for (size_t i = 0; i < levels.size(); ++i) {
+      auto& level = levels[i];
       std::memcpy(mapped + level.offset, level.data.data(), level.data.size());
-    staging->unmap();
+      RecycleLevel(i, level.data);
+    }
+    staging.Finish();
     RenderCommandList* commands = UploadCommands(queue);
     if (commands == nullptr) return nullptr;
     commands->barriers(RenderBarrierStage::COPY,
                        RenderTextureBarrier(existing, RenderTextureLayout::COPY_DEST));
     for (uint32_t mip = 0; mip < levels.size(); ++mip) {
       const Level& level = levels[mip];
-      commands->copyTextureRegion(RenderTextureCopyLocation::Subresource(existing, mip),
-          RenderTextureCopyLocation::PlacedFootprint(staging.get(), info.host, level.width,
-                                                     level.height, 1, level.row_width, level.offset));
+      commands->copyTextureRegion(
+          RenderTextureCopyLocation::Subresource(existing, mip),
+          RenderTextureCopyLocation::PlacedFootprint(staging.buffer, info.host, level.width,
+                                                     level.height, 1, level.row_width,
+                                                     staging.offset + level.offset));
     }
     commands->barriers(RenderBarrierStage::GRAPHICS,
                        RenderTextureBarrier(existing, RenderTextureLayout::SHADER_READ));
-    EndUpload(std::move(staging), staging_size);
+    EndUpload(staging_size);
     ++g_decoded;
-    if (bytes_out != nullptr)
-      *bytes_out = staging_size;
+    bytes_out = staging_size;
     return created;
   }
 
@@ -1639,14 +1612,12 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
       expanding ? width_blocks * info.block_bytes : upload_row_bytes;
 
   std::vector<uint8_t> texels;
+  if (deferred.levels <= 1)
+    texels = std::move(g_level_scratch[0]);
   uint32_t origin_x = 0, origin_y = 0;
   PackedLevel0Origin(fetch, info, origin_x, origin_y);
-  if (!ReadTexels(GuestPhysicalPointer(memory_base,
-                                       fetch.base_address +
-                                           uint32_t(Level0ByteOffset(fetch, info)),
-                                       SourceExtentBytes(fetch, info)),
-                  fetch, info,
-                  read_row_bytes, texels, origin_x, origin_y)) {
+  if (!ReadTexels(memory_base, fetch.base_address + uint32_t(Level0ByteOffset(fetch, info)),
+                  fetch, info, read_row_bytes, texels, origin_x, origin_y)) {
     // ReadTexels has already counted why, so this does not count it again.
     // Only on the first attempt at an address: a retry that fails again is the
     // expected case for a slot holding a stale fetch constant, and logging it
@@ -1711,44 +1682,10 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
     texels.swap(widened);
   }
 
-  if (const uint32_t generated = GeneratedMipLevelCount(fetch); generated > 1) {
-    MipChainSource source;
-    source.width = fetch.width;
-    source.height = fetch.height;
-    source.upload_row_bytes = upload_row_bytes;
-    source.upload_row_texels = upload_row_texels;
-    source.width_blocks = width_blocks;
-    source.height_blocks = height_blocks;
-    source.format = fetch.format;
-    source.block_bytes = info.block_bytes;
-    source.levels = generated;
-    source.decoded = IsBlockExpand(info.expand);
-    if (g_defer_mip_chain != nullptr && existing == nullptr) {
-      // Level 0 alone below; the chain follows from the mip worker.
-      source.texels = texels;
-      *g_defer_mip_chain = std::move(source);
-      g_deferred_mip_chain = true;
-    } else {
-      source.texels = std::move(texels);
-      std::unique_ptr<RenderTexture> created;
-      uint64_t bytes = 0;
-      if (!UploadLevels(BuildGeneratedLevels(std::move(source)), fetch.width, fetch.height,
-                        info.host, existing, created, bytes)) {
-        CountRefusal(g_refused_upload);
-        return nullptr;
-      }
-      if (bytes_out != nullptr)
-        *bytes_out = bytes;
-      ++g_decoded;
-      ++g_generated_mip_textures;
-      return created;
-    }
-  }
-
   std::unique_ptr<RenderTexture> created;
   if (existing == nullptr) {
-    created = device->createTexture(
-        RenderTextureDesc::Texture2D(fetch.width, fetch.height, 1, info.host));
+    created = CreateMirrorTexture(device,
+                                  RenderTextureDesc::Texture2D(fetch.width, fetch.height, 1, info.host));
     if (!created) {
       CountRefusal(g_refused_upload);
       return nullptr;
@@ -1756,18 +1693,14 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
     existing = created.get();
   }
 
-  auto staging = device->createBuffer(RenderBufferDesc::UploadBuffer(texels.size()));
-  if (!staging) {
-    CountRefusal(g_refused_upload);
-    return nullptr;
-  }
-  auto* mapped = static_cast<uint8_t*>(staging->map());
+  auto staging = AllocateStaging(device, texels.size());
+  auto* mapped = staging.data;
   if (mapped == nullptr) {
     CountRefusal(g_refused_upload);
     return nullptr;
   }
   std::memcpy(mapped, texels.data(), texels.size());
-  staging->unmap();
+  staging.Finish();
 
   // Not the frame's list, for the same reason the overlay's upload uses its
   // own: this runs from inside a draw, and the frame's list is mid-record.
@@ -1780,14 +1713,28 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
                    RenderTextureBarrier(existing, RenderTextureLayout::COPY_DEST));
   upload->copyTextureRegion(
       RenderTextureCopyLocation::Subresource(existing),
-      RenderTextureCopyLocation::PlacedFootprint(staging.get(), info.host, fetch.width,
-                                                 fetch.height, 1, upload_row_texels));
+      RenderTextureCopyLocation::PlacedFootprint(staging.buffer, info.host, fetch.width,
+                                                 fetch.height, 1, upload_row_texels,
+                                                 staging.offset));
   upload->barriers(RenderBarrierStage::GRAPHICS,
                    RenderTextureBarrier(existing, RenderTextureLayout::SHADER_READ));
-  EndUpload(std::move(staging), texels.size());
+  EndUpload(texels.size());
 
-  if (bytes_out != nullptr)
-    *bytes_out = texels.size();
+  bytes_out = texels.size();
+  if (deferred.levels > 1) {
+    deferred.width = fetch.width;
+    deferred.height = fetch.height;
+    deferred.upload_row_bytes = upload_row_bytes;
+    deferred.upload_row_texels = upload_row_texels;
+    deferred.width_blocks = width_blocks;
+    deferred.height_blocks = height_blocks;
+    deferred.format = fetch.format;
+    deferred.block_bytes = info.block_bytes;
+    deferred.decoded = IsBlockExpand(info.expand);
+    deferred.texels = std::move(texels);
+  } else {
+    RecycleLevel(0, texels);
+  }
   ++g_decoded;
   if (g_decoded <= 8) {
     REXLOG_DEBUG(
@@ -1796,8 +1743,6 @@ std::unique_ptr<RenderTexture> DecodeAndUpload(uint8_t* memory_base, const Textu
         fetch.endianness, fetch.base_address);
   }
 
-  // On a refresh there is no new object to hand back; the caller keeps the one
-  // it already has, which now holds the new contents.
   return created;
 }
 
@@ -1954,10 +1899,9 @@ bool DecodeLevel0RGBA(uint8_t* memory_base, const TextureFetch& fetch, const For
   std::vector<uint8_t> texels;
   const bool counting = g_count_refusals;
   g_count_refusals = false;
-  const bool read = ReadTexels(
-      GuestPhysicalPointer(memory_base, fetch.base_address + uint32_t(Level0ByteOffset(fetch, info)),
-                           SourceExtentBytes(fetch, info)),
-      fetch, info, read_row, texels, origin_x, origin_y);
+  const bool read = ReadTexels(memory_base,
+                               fetch.base_address + uint32_t(Level0ByteOffset(fetch, info)),
+                               fetch, info, read_row, texels, origin_x, origin_y);
   g_count_refusals = counting;
   if (!read)
     return false;
@@ -2047,14 +1991,14 @@ std::unique_ptr<RenderTexture> UploadReplacement(const TextureReplacementData& d
 
   std::unique_ptr<RenderTexture> created;
   if (existing == nullptr) {
-    created = device->createTexture(RenderTextureDesc::Texture2D(
+    created = CreateMirrorTexture(device, RenderTextureDesc::Texture2D(
         data.width, data.height, mip_levels, RenderFormat::R8G8B8A8_UNORM));
     if (!created)
       return nullptr;
     existing = created.get();
   }
-  auto staging = device->createBuffer(RenderBufferDesc::UploadBuffer(staging_size));
-  auto* mapped = staging ? static_cast<uint8_t*>(staging->map()) : nullptr;
+  auto staging = AllocateStaging(device, staging_size);
+  auto* mapped = staging.data;
   if (mapped == nullptr)
     return nullptr;
 
@@ -2070,7 +2014,7 @@ std::unique_ptr<RenderTexture> UploadReplacement(const TextureReplacementData& d
       std::memcpy(mapped + level.offset + size_t(y) * level.row_texels * 4,
                   image.data() + size_t(y) * level.width * 4, size_t(level.width) * 4);
   }
-  staging->unmap();
+  staging.Finish();
 
   RenderCommandList* upload = UploadCommands(queue);
   if (upload == nullptr)
@@ -2081,13 +2025,14 @@ std::unique_ptr<RenderTexture> UploadReplacement(const TextureReplacementData& d
     const Level& level = levels[mip];
     upload->copyTextureRegion(
         RenderTextureCopyLocation::Subresource(existing, mip),
-        RenderTextureCopyLocation::PlacedFootprint(staging.get(), RenderFormat::R8G8B8A8_UNORM,
+        RenderTextureCopyLocation::PlacedFootprint(staging.buffer, RenderFormat::R8G8B8A8_UNORM,
                                                    level.width, level.height, 1,
-                                                   level.row_texels, level.offset));
+                                                   level.row_texels,
+                                                   staging.offset + level.offset));
   }
   upload->barriers(RenderBarrierStage::GRAPHICS,
                    RenderTextureBarrier(existing, RenderTextureLayout::SHADER_READ));
-  EndUpload(std::move(staging), staging_size);
+  EndUpload(staging_size);
   if (bytes_out != nullptr)
     *bytes_out = staging_size;
   return created;
@@ -2186,8 +2131,8 @@ void ReplaceEntryTexture(MirroredTexture* entry, std::unique_ptr<RenderTexture> 
 
 // The mip worker: builds generated chains for textures uploaded with level 0
 // alone, and hands them back to the guest thread, which swaps in the full
-// texture. Entries are only ever touched on the guest thread; a job carries its
-// entry's address purely as a key into g_mip_pending.
+// texture. Only the guest thread touches entries. Jobs carry an id, so
+// a worker result that loses a race with a refresh or eviction is discarded.
 struct MipJob {
   uint64_t id = 0;
   uint32_t width = 0, height = 0;
@@ -2199,7 +2144,7 @@ struct MipJob {
 std::mutex g_mip_mutex;
 std::condition_variable g_mip_wake;
 std::deque<MipJob> g_mip_queue;
-std::vector<MipJob> g_mip_done;
+std::deque<MipJob> g_mip_done;
 std::thread g_mip_thread;
 bool g_mip_stop = false;
 
@@ -2207,8 +2152,9 @@ bool g_mip_stop = false;
 uint64_t g_mip_next_id = 1;
 std::unordered_map<uint64_t, MirroredTexture*> g_mip_pending;
 
-// Swapping a finished chain in costs a texture, a staging buffer and the copy.
-constexpr double kMipApplyBudgetMs = 2.0;
+// Leave half a millisecond of the old 2 ms budget for an upload already
+// started. A single large texture can still exceed the budget.
+constexpr auto kMipApplyBudget = std::chrono::microseconds(1500);
 
 void MipWorker() {
   for (;;) {
@@ -2237,7 +2183,6 @@ void QueueMipChain(MirroredTexture* entry, const TextureFetch& fetch, const Form
   job.height = fetch.height;
   job.format = info.host;
   job.source = std::move(source);
-  entry->single_level = true;
   entry->mip_job = job.id;
   g_mip_pending[job.id] = entry;
   {
@@ -2248,29 +2193,35 @@ void QueueMipChain(MirroredTexture* entry, const TextureFetch& fetch, const Form
 }
 
 void ForgetMipChain(MirroredTexture* entry) {
-  if (entry->mip_job != 0)
-    g_mip_pending.erase(entry->mip_job);
-  entry->mip_job = 0;
+  const auto id = std::exchange(entry->mip_job, uint64_t{0});
+  if (!id)
+    return;
+  g_mip_pending.erase(id);
+  // Rapidly changing textures can replace several jobs before the worker
+  // reaches them. Drop superseded inputs now. A job already running will
+  // fail the pending-id check when its result comes back.
+  std::lock_guard<std::mutex> lock(g_mip_mutex);
+  const auto queued = std::find_if(g_mip_queue.begin(), g_mip_queue.end(),
+                                   [id](const MipJob& job) { return job.id == id; });
+  if (queued != g_mip_queue.end())
+    g_mip_queue.erase(queued);
 }
 
 // Swap finished chains in, within a small per frame budget. A job whose entry
 // was refreshed or evicted since is dropped.
 void ApplyMipChains() {
-  std::vector<MipJob> done;
-  {
-    std::lock_guard<std::mutex> lock(g_mip_mutex);
-    if (g_mip_done.empty())
-      return;
-    done.swap(g_mip_done);
-  }
   const auto start = std::chrono::steady_clock::now();
-  size_t used = 0;
-  for (; used < done.size(); ++used) {
-    if (used != 0 && std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - start)
-                             .count() >= kMipApplyBudgetMs)
-      break;
-    MipJob& job = done[used];
+  do {
+    MipJob job;
+    {
+      std::lock_guard<std::mutex> lock(g_mip_mutex);
+      if (g_mip_done.empty())
+        return;
+      // Keep the backlog in FIFO order. Moving it out and appending it again
+      // every frame would put old results behind newly completed ones.
+      job = std::move(g_mip_done.front());
+      g_mip_done.pop_front();
+    }
     const auto found = g_mip_pending.find(job.id);
     if (found == g_mip_pending.end())
       continue;
@@ -2280,17 +2231,12 @@ void ApplyMipChains() {
     HitchTimer hitch(g_hitch.upload_ns, g_hitch.uploads);
     std::unique_ptr<RenderTexture> created;
     uint64_t bytes = 0;
-    if (!UploadLevels(job.levels, job.width, job.height, job.format, nullptr, created, bytes))
+    if (!UploadLevels(job.levels, job.width, job.height, job.format, created, bytes))
       continue;
     ReplaceEntryTexture(entry, std::move(created), bytes);
     entry->single_level = false;
     ++g_generated_mip_textures;
-  }
-  if (used < done.size()) {
-    std::lock_guard<std::mutex> lock(g_mip_mutex);
-    g_mip_done.insert(g_mip_done.end(), std::make_move_iterator(done.begin() + used),
-                      std::make_move_iterator(done.end()));
-  }
+  } while (std::chrono::steady_clock::now() - start < kMipApplyBudget);
 }
 
 void StopMipWorker() {
@@ -2357,25 +2303,24 @@ bool FillTexture(MirroredTexture* entry, uint8_t* memory_base, const TextureFetc
     }
   }
 
-  // The decode can only refresh in place a texture it made itself, and with
-  // every level it is going to write.
-  RenderTexture* existing =
-      entry->replaced || entry->single_level ? nullptr : entry->texture.get();
-  uint64_t bytes = 0;
+  // Do not refresh just level zero of a full chain: the sampler would see
+  // stale lower mips. Use a single-level texture until this version's chain
+  // is ready. Another refresh while it is pending can reuse it in place.
   MipChainSource deferred;
-  g_defer_mip_chain = entry->texture ? nullptr : &deferred;
-  g_deferred_mip_chain = false;
-  auto created = DecodeAndUpload(memory_base, fetch, info, existing, &bytes);
-  g_defer_mip_chain = nullptr;
-  if (created) {
-    ReplaceEntryTexture(entry, std::move(created), bytes);
-    entry->replaced = false;
-    entry->single_level = false;
-    if (g_deferred_mip_chain)
-      QueueMipChain(entry, fetch, info, std::move(deferred));
-  } else if (existing == nullptr) {
+  deferred.levels = GeneratedMipLevelCount(fetch);
+  const bool generate = deferred.levels > 1;
+  RenderTexture* existing =
+      entry->replaced || entry->single_level != generate ? nullptr : entry->texture.get();
+  uint64_t bytes = 0;
+  auto created = DecodeAndUpload(memory_base, fetch, info, existing, bytes, deferred);
+  if (!bytes || (!created && !existing))
     return false;
-  }
+  if (created)
+    ReplaceEntryTexture(entry, std::move(created), bytes);
+  entry->replaced = false;
+  entry->single_level = generate;
+  if (generate)
+    QueueMipChain(entry, fetch, info, std::move(deferred));
   entry->replacement_hash = hash;
   if (replacement != nullptr && hash != 0 && REXCVAR_GET(texture_dump_enabled) &&
       entry->dumps < kMaxDumpsPerTexture) {
@@ -2506,8 +2451,10 @@ void* TextureMirrorLookup(uint8_t* memory_base, const TextureFetch& fetch) {
         ++g_refreshed;
         if (candidate->sources.size() > 1)
           ++g_mip_ranges_refreshed;
-        FillTexture(candidate, memory_base, fetch, info);
-        candidate->content_hash = hash;
+        if (FillTexture(candidate, memory_base, fetch, info))
+          candidate->content_hash = hash;
+        else
+          candidate->watch_dirty.store(true, std::memory_order_relaxed);
       }
     }
     return candidate->texture.get();
@@ -2749,6 +2696,8 @@ void ShutdownTextureMirror() {
     g_watches.clear();
   }
   StopMipWorker();
+  for (auto& level : g_level_scratch)
+    std::vector<uint8_t>().swap(level);
   g_texture_index.clear();
   g_textures.clear();
   g_replacement.reset();
@@ -2756,7 +2705,10 @@ void ShutdownTextureMirror() {
   // Dropped rather than flushed: the queue is already idle and the device is
   // going away, so a batch left open has nothing left to copy into.
   g_upload_batch = UploadBatch{};
-  g_upload_in_flight.clear();
+  for (uint32_t slot = 0; slot < kFramesInFlight; ++slot) {
+    g_upload_in_flight[slot].clear();
+    g_upload_arenas[slot].Clear();
+  }
 }
 
 }  // namespace eternalsonata
