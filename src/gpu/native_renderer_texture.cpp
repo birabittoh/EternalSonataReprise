@@ -33,9 +33,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#else
+#elif defined(__linux__)
 #include <sys/uio.h>
 #include <unistd.h>
+
+#include <cerrno>
 #endif
 
 #include "native_renderer.h"
@@ -81,24 +83,17 @@ uint32_t Log2Ceil(uint32_t value) {
   return n;
 }
 
-// Is the whole of [start, start + bytes) readable?
-//
-// A fetch constant is guest state, and a stage can hold one that points at
-// memory the guest has not committed: an address left over from a freed
-// resource, or a slot the game never cleared because it never sampled it. The
-// guest only fetches from stages its shader reads, but the mirror visits all
-// sixteen because it cannot know which those are without reflecting the blob.
-// The first texture the title binds is this case (0x0AF5C000 at the second
-// pipeline).
-//
-#ifndef _WIN32
+#ifdef __linux__
 // rex::memory::QueryProtect reads and parses /proc/self/maps on every call,
 // about 70 us with the ~760 mappings this title runs with, and the mirror asks
 // several times per decoded texture. process_vm_readv on our own pid answers
 // the same question from the kernel: it honours each page's host protection and
 // reports a fault as an error instead of a signal. Protection is per page, so
 // one byte per page is enough.
-uint64_t ProbeReadableBytes(const uint8_t* start, uint64_t bytes) {
+//
+// False when the call itself is unavailable (a seccomp filter, or a kernel built
+// without it), which says nothing about the pages.
+bool ProbeReadableBytes(const uint8_t* start, uint64_t bytes, uint64_t& readable) {
   static const uint64_t page = uint64_t(sysconf(_SC_PAGESIZE));
   static const pid_t self = getpid();
   const uint64_t begin = uint64_t(reinterpret_cast<uintptr_t>(start));
@@ -116,16 +111,29 @@ uint64_t ProbeReadableBytes(const uint8_t* start, uint64_t bytes) {
     // A partial transfer stops at the first iovec it cannot read, which is the
     // first unreadable page.
     const ssize_t read = process_vm_readv(self, &local, 1, remote, count, 0);
+    if (read < 0 && errno != EFAULT)
+      return false;
     const uint64_t readable_pages = read < 0 ? 0 : uint64_t(read);
     cursor += readable_pages * page;
     if (readable_pages < count)
       break;
   }
   const uint64_t readable_end = std::min(cursor, end);
-  return readable_end > begin ? readable_end - begin : 0;
+  readable = readable_end > begin ? readable_end - begin : 0;
+  return true;
 }
 #endif
 
+// Is the whole of [start, start + bytes) readable?
+//
+// A fetch constant is guest state, and a stage can hold one that points at
+// memory the guest has not committed: an address left over from a freed
+// resource, or a slot the game never cleared because it never sampled it. The
+// guest only fetches from stages its shader reads, but the mirror visits all
+// sixteen because it cannot know which those are without reflecting the blob.
+// The first texture the title binds is this case (0x0AF5C000 at the second
+// pipeline).
+//
 // Returns how many bytes from `start` are readable, capped at `bytes`. A count
 // rather than a flag, because a refusal one page short of the end is a
 // different bug from nothing mapped at all.
@@ -149,8 +157,11 @@ uint64_t GuestRangeReadableBytes(const uint8_t* start, uint64_t bytes) {
   }
   return cursor > end ? bytes : uint64_t(cursor - start);
 #else
-  if (REXCVAR_GET(native_readable_probe))
-    return ProbeReadableBytes(start, bytes);
+#ifdef __linux__
+  uint64_t readable = 0;
+  if (REXCVAR_GET(native_readable_probe) && ProbeReadableBytes(start, bytes, readable))
+    return readable;
+#endif
   const uint8_t* cursor = start;
   const uint8_t* end = start + bytes;
   while (cursor < end) {
