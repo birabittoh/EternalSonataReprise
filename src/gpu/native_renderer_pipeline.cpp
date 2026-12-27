@@ -4,13 +4,18 @@
 
 #include "native_renderer_pipeline_internal.h"
 
+#include <atomic>
+#include <chrono>
 #include <iterator>
 #include <memory>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include <rex/logging.h>
 
 #include "guest_shaders.h"
+#include "d3d12_pipeline_recipe.h"
 #include "native_renderer_plume.h"
 #include "native_renderer_plume_internal.h"
 #include "native_renderer_profile.h"
@@ -643,6 +648,18 @@ struct GuestPipeline {
 namespace {
 
 std::vector<std::unique_ptr<GuestPipeline>> g_pipelines;
+
+// Keep speculative objects separate until the *entire* live request matches.
+// In particular, never take a guest declaration identity from a file.
+struct PreparedPipeline {
+  PipelineRecipe recipe;
+  std::unique_ptr<GuestPipeline> object;
+};
+std::vector<PreparedPipeline> g_prepared;
+std::atomic<size_t> g_prepared_count{0};
+std::vector<PipelineRecipe> g_recipes;
+bool g_collect_recipes = false;
+
 std::unique_ptr<RenderPipelineLayout> g_layout;
 bool g_layout_failed = false;
 
@@ -654,6 +671,10 @@ std::unique_ptr<RenderShader> g_pixel_shaders[d3d::kShaderTableEntries];
 
 std::unique_ptr<RenderShader> g_sprite_batch_vertex_shader;
 std::unique_ptr<RenderShader> g_sprite_batch_pixel_shader;
+
+#ifdef _WIN32
+std::jthread g_warm_thread;
+#endif
 
 uint64_t g_requests = 0;
 uint64_t g_hits = 0;
@@ -908,8 +929,10 @@ const GuestWidenedElement* GuestPipelineWidenedElements(const GuestPipeline* pip
   return pipeline->widened;
 }
 
-const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
-  ++g_requests;
+static const GuestPipeline* BuildOrAcquirePipeline(const PipelineRequest& request,
+                                                   std::unique_ptr<GuestPipeline>* prepare) {
+  if (!prepare)
+    ++g_requests;
 
   if (request.vertex_slot < 0 || request.pixel_slot < 0) {
     Refuse(kRefuseUnresolvedSlot, "a bound shader object is not in the guest's own shader table");
@@ -938,12 +961,7 @@ const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
   key.targets = uint8_t((request.has_color_target ? 1u : 0u) | (request.has_depth_target ? 2u : 0u));
   key.sprite_batch = request.sprite_batch ? 1u : 0u;
   key.samples = uint8_t(request.samples);
-  // RB_COLORCONTROL alpha_to_mask_enable, which only means anything with
-  // samples to mask.
-  key.alpha_to_coverage = request.samples > 1 && request.has_color_target &&
-                                  request.state.valid && request.state.alpha_to_mask_enabled
-                              ? 1u
-                              : 0u;
+  key.alpha_to_coverage = request.AlphaToCoverage();
   key.declaration_identity = request.declaration->identity;
   if (request.state.valid) {
     key.depth_control = request.state.depth_control;
@@ -973,6 +991,25 @@ const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
     if (candidate->key == key) {
       ++g_hits;
       return candidate.get();
+    }
+  }
+
+  PipelineRecipe recipe{};
+  const bool collect = g_collect_recipes && !prepare && PipelineRecipe::Capture(request, recipe);
+  if (collect) {
+    // The worker never revisits a published entry. If it has not reached
+    // this draw yet, compile on demand without waiting for the queue.
+    const size_t ready = g_prepared_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < ready; ++i) {
+      auto& prepared = g_prepared[i];
+      if (prepared.object && prepared.recipe == recipe) {
+        prepared.object->key = key;
+        g_pipelines.push_back(std::move(prepared.object));
+        if (RememberRecipe(g_recipes, recipe))
+          PlumeNotePipelineCreated();
+        ++g_hits;
+        return g_pipelines.back().get();
+      }
     }
   }
 
@@ -1257,6 +1294,12 @@ const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
   desc.multisampling.sampleCount = request.samples;
   desc.alphaToCoverageEnabled = key.alpha_to_coverage != 0;
 
+  pipeline->desc = desc;
+  pipeline->has_desc = request.has_color_target;
+  if (prepare) {
+    *prepare = std::move(pipeline);
+    return prepare->get();
+  }
   {
     HitchTimer hitch(g_hitch.pipeline_ns, g_hitch.pipelines);
     pipeline->pipeline = device->createGraphicsPipeline(desc);
@@ -1267,9 +1310,8 @@ const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
            "disagree with what the blobs declare", request.vertex_slot, request.pixel_slot);
     return nullptr;
   }
-  PlumeNotePipelineCreated();
-  pipeline->desc = desc;
-  pipeline->has_desc = request.has_color_target;
+  if (!g_collect_recipes || (collect && RememberRecipe(g_recipes, recipe)))
+    PlumeNotePipelineCreated();
 
   REXLOG_DEBUG(
       "native_renderer: pipeline #{} vs={} ps={} decl {:016X} topology {} over {} input "
@@ -1280,6 +1322,10 @@ const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
 
   g_pipelines.push_back(std::move(pipeline));
   return g_pipelines.back().get();
+}
+
+const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
+  return BuildOrAcquirePipeline(request, nullptr);
 }
 
 void LogPipelineSummary() {
@@ -1318,7 +1364,76 @@ void LogPipelineSummary() {
   }
 }
 
+void WarmGuestPipelines(const std::vector<PipelineRecipe>& recipes) {
+#ifdef _WIN32
+  if (g_collect_recipes || !g_pipelines.empty())
+    return;
+  g_collect_recipes = true;
+  if (recipes.empty())
+    return;
+  auto* device = PlumeDevice();
+  const auto start = std::chrono::steady_clock::now();
+  const auto samples = device->getSampleCountsSupported(FrameColorFormat()) &
+                       device->getSampleCountsSupported(FrameDepthFormat());
+  g_recipes.reserve(recipes.size());
+  g_prepared.reserve(recipes.size());
+  for (const auto& recipe : recipes) {
+    PipelineRequest request{};
+    VertexDeclaration decl{};
+    if (!recipe.Restore(request, decl) ||
+        (request.samples > 1 && !(samples & request.samples)) ||
+        FindRecipe(g_recipes, recipe) != g_recipes.end())
+      continue;
+    std::unique_ptr<GuestPipeline> object;
+    if (BuildOrAcquirePipeline(request, &object)) {
+      g_prepared.push_back({recipe, std::move(object)});
+      g_recipes.push_back(recipe);
+    }
+  }
+  if (g_prepared.empty())
+    return;
+  // Only the driver call runs in parallel. Descriptors point into the
+  // owning GuestPipeline and the renderer's immutable shaders and layout.
+  // Neither the vector nor those resources can be freed until we join.
+  try {
+    g_warm_thread = std::jthread([device](std::stop_token stop) {
+      const auto begin = std::chrono::steady_clock::now();
+      size_t built = 0;
+      for (size_t i = 0; i < g_prepared.size() && !stop.stop_requested(); ++i) {
+        auto& object = g_prepared[i].object;
+        object->pipeline = device->createGraphicsPipeline(object->desc);
+        if (object->pipeline)
+          ++built;
+        else
+          object.reset();
+        g_prepared_count.store(i + 1, std::memory_order_release);
+      }
+      const auto elapsed = std::chrono::steady_clock::now() - begin;
+      REXLOG_INFO("native_renderer: warmed {} D3D12 pipelines in {:.1f} ms in background",
+                  built, std::chrono::duration<double, std::milli>(elapsed).count());
+    });
+  } catch (const std::system_error&) {
+    g_prepared.clear();
+    REXLOG_WARN("native_renderer: could not start D3D12 pipeline worker");
+    return;
+  }
+  REXLOG_INFO("native_renderer: queued {} D3D12 pipelines in {:.1f} ms", g_prepared.size(),
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+#endif
+}
+
+bool GetGuestPipelineRecipes(std::vector<uint8_t>& data) {
+  return g_collect_recipes && WriteRecipes(g_recipes, data);
+}
+
 void ShutdownGuestPipelines() {
+#ifdef _WIN32
+  g_warm_thread = {};  // Request stop and join before releasing the device or shaders.
+#endif
+  g_prepared_count.store(0, std::memory_order_relaxed);
+  g_prepared.clear();
+  g_recipes.clear();
+  g_collect_recipes = false;
   g_pipelines.clear();
   for (auto& shader : g_vertex_shaders)
     shader.reset();

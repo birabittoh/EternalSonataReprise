@@ -38,6 +38,7 @@
 #include "native_renderer_draw.h"
 #include "native_renderer_frame.h"
 #include "native_renderer_texture.h"
+#include "d3d12_pipeline_recipe.h"
 #include "native_renderer_pipeline.h"
 #include "native_renderer_plume_internal.h"
 #include "native_renderer_profile.h"
@@ -45,6 +46,9 @@
 REXCVAR_DECLARE(bool, native_deferred_recording);
 REXCVAR_DECLARE(bool, native_upload_pages);
 REXCVAR_DECLARE(int32_t, native_texture_budget_mb);
+
+REXCVAR_DEFINE_BOOL(native_pipeline_warmup, true, "Eternal Sonata",
+                    "Prepare recently used D3D12 pipelines in the background.");
 
 namespace plume {
 #ifdef _WIN32
@@ -489,14 +493,46 @@ bool RebuildSwapChain(void* window_handle) {
 // stalls for seconds, every session.
 constexpr auto kPipelineCacheSaveDelay = std::chrono::seconds(3);
 uint32_t g_pipelines_unsaved = 0;
+std::chrono::steady_clock::time_point g_first_unsaved_pipeline;
 std::chrono::steady_clock::time_point g_last_pipeline_created;
 std::atomic<bool> g_pipeline_cache_writing{false};
 
 std::filesystem::path g_pipeline_cache_path;
 
-std::filesystem::path PipelineCachePath() { return g_pipeline_cache_path; }
+std::filesystem::path PipelineCachePath() {
+  if (g_backend.api_name == "D3D12" && !g_pipeline_cache_path.empty())
+    return g_pipeline_cache_path.parent_path() / "pipelines-d3d12.bin";
+  return g_pipeline_cache_path;
+}
+
+void LoadRecipes(const std::filesystem::path& path, std::vector<PipelineRecipe>& recipes) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in)
+    return;
+  const std::streamoff bytes = in.tellg();
+  if (bytes > 0 && uint64_t(bytes) <= kPipelineRecipeMaxBytes) {
+    std::vector<uint8_t> data(static_cast<size_t>(bytes));
+    in.seekg(0);
+    if (in.read(reinterpret_cast<char*>(data.data()), bytes) && ReadRecipes(data, recipes))
+      return;
+  }
+  REXLOG_WARN("native_renderer: ignoring malformed D3D12 pipeline cache");
+}
+
+void PrepareD3D12Pipelines() {
+  if (g_backend.api_name != "D3D12" || !REXCVAR_GET(native_pipeline_warmup))
+    return;
+  const auto path = PipelineCachePath();
+  if (path.empty())
+    return;
+  std::vector<PipelineRecipe> recipes;
+  LoadRecipes(path, recipes);
+  WarmGuestPipelines(recipes);
+}
 
 void LoadPipelineCache() {
+  if (g_backend.api_name == "D3D12")
+    return;  // The guest pipeline builder needs the ready device below.
   if (g_backend.api_name != "Vulkan") {
     REXLOG_INFO("native_renderer: {} backend has no pipeline cache support", g_backend.api_name);
     return;
@@ -515,8 +551,7 @@ void LoadPipelineCache() {
               data.size() / 1024);
 }
 
-void WritePipelineCache(std::vector<uint8_t> data) {
-  const auto path = PipelineCachePath();
+void WritePipelineCache(const std::filesystem::path& path, std::vector<uint8_t> data) {
   if (path.empty())
     return;
   std::error_code ec;
@@ -543,17 +578,26 @@ void SavePipelineCache(bool wait) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   std::vector<uint8_t> data;
-  if (!g_backend.device || !g_backend.device->getPipelineCacheData(data) || data.empty())
+  if (!g_backend.device)
     return;
+  if (g_backend.api_name == "D3D12") {
+    if (!GetGuestPipelineRecipes(data)) {
+      g_pipelines_unsaved = 0;
+      return;
+    }
+  } else if (!g_backend.device->getPipelineCacheData(data) || data.empty()) {
+    return;
+  }
+  const auto path = PipelineCachePath();
   g_pipelines_unsaved = 0;
   if (wait) {
-    WritePipelineCache(std::move(data));
+    WritePipelineCache(path, std::move(data));
     return;
   }
   // Detached, since the process may end without a shutdown to join it.
   g_pipeline_cache_writing.store(true, std::memory_order_release);
-  std::thread([data = std::move(data)]() mutable {
-    WritePipelineCache(std::move(data));
+  std::thread([path, data = std::move(data)]() mutable {
+    WritePipelineCache(path, std::move(data));
     g_pipeline_cache_writing.store(false, std::memory_order_release);
   }).detach();
 }
@@ -561,8 +605,14 @@ void SavePipelineCache(bool wait) {
 // Android kills the process rather than shutting it down, so the cache is
 // saved once pipeline creation has gone quiet instead of only at exit.
 void MaybeSavePipelineCache() {
-  if (g_pipelines_unsaved != 0 &&
-      std::chrono::steady_clock::now() - g_last_pipeline_created >= kPipelineCacheSaveDelay)
+  if (!g_pipelines_unsaved)
+    return;
+  // On Windows the title can hard-exit. Bound the interval even when a
+  // sequence of new scenes leaves no quiet period for a recipe save.
+  const auto now = std::chrono::steady_clock::now();
+  const bool d3d12 = g_backend.api_name == "D3D12";
+  if (now - g_last_pipeline_created >= (d3d12 ? std::chrono::seconds(1) : kPipelineCacheSaveDelay) ||
+      (d3d12 && now - g_first_unsaved_pipeline >= std::chrono::seconds(5)))
     SavePipelineCache(false);
 }
 
@@ -573,8 +623,9 @@ void PlumeSetPipelineCachePath(std::filesystem::path path) {
 }
 
 void PlumeNotePipelineCreated() {
-  ++g_pipelines_unsaved;
   g_last_pipeline_created = std::chrono::steady_clock::now();
+  if (++g_pipelines_unsaved == 1)
+    g_first_unsaved_pipeline = g_last_pipeline_created;
 }
 
 RenderDevice* PlumeDevice() {
@@ -829,6 +880,7 @@ bool InitPlumeBackend(void* window_handle, void* window_view) {
   }
 
   g_ready.store(true, std::memory_order_release);
+  PrepareD3D12Pipelines();
   return true;
 }
 
