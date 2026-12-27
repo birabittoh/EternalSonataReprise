@@ -38,6 +38,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 #include "native_renderer_d3d.h"
 #include "native_renderer_state.h"
@@ -144,6 +145,11 @@ struct PipelineRequest {
   // same way a shader change does. An invalid state (no device yet) keeps the
   // conservative defaults this used before the state was read at all.
   GuestRenderState state;
+
+  // Only the effective alpha-to-coverage bit enters the PSO and its recipe.
+  bool AlphaToCoverage() const {
+    return samples > 1 && has_color_target && state.valid && (state.color_control & 0x10u);
+  }
 };
 
 // An assembled pipeline. Opaque here; native_renderer_pipeline_internal.h turns
@@ -164,5 +170,10 @@ void LogPipelineSummary();
 
 // Drop every pipeline. The device is going away, so this has to run first.
 void ShutdownGuestPipelines();
+
+// Call once on the initialized backend, before the first guest draw.
+struct PipelineRecipe;
+void WarmGuestPipelines(const std::vector<PipelineRecipe>& recipes);
+bool GetGuestPipelineRecipes(std::vector<uint8_t>& data);
 
 }  // namespace eternalsonata
