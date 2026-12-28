@@ -34,6 +34,9 @@ uint64_t ReadMaxFreq(int cpu) {
   return khz;
 }
 
+// The render, worker and audio threads starve each other on fewer cores than this.
+constexpr int kMinBigCores = 3;
+
 // Every core faster than the slowest cluster. A prime core can clock well
 // ahead of its big siblings (Snapdragon 865: 2.84 against 2.42 GHz), so the
 // line is drawn just above the little cores.
@@ -55,8 +58,9 @@ bool BigCoreSet(cpu_set_t* set) {
       ++big;
     }
   }
-  // Nothing to gain on a phone whose cores are all alike.
-  return big > 0 && big < count;
+  // Snapdragon 8 Elite has two prime cores and no little ones, so the slowest
+  // cluster is worth using there.
+  return big >= kMinBigCores && big < count;
 }
 
 bool IsGuestThread(pid_t tid) {
@@ -89,6 +93,7 @@ void PinGuestThreadsToBigCores() {
 
   if (pinned.empty() && !BigCoreSet(&big)) {
     usable = false;
+    REXLOG_INFO("affinity: too few big cores to pin to, leaving threads to the scheduler");
     return;
   }
 
