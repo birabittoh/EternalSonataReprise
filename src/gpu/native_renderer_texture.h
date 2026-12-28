@@ -79,6 +79,12 @@ void TextureMirrorBeginFrame();
 // list is submitted, or that frame draws against textures never copied.
 void TextureUploadFlush();
 
+// A batch can have been submitted early even if the frame never finished.
+bool TextureUploadSubmitted(uint32_t slot);
+
+// Called only after the queue fence covering the slot's uploads has signalled.
+void TextureUploadRetireSlot(uint32_t slot);
+
 void LogTextureMirrorSummary();
 
 // Drop every host texture. The device is going away, so this has to run first.

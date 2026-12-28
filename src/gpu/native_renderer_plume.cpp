@@ -43,6 +43,8 @@
 #include "native_renderer_profile.h"
 
 REXCVAR_DECLARE(bool, native_deferred_recording);
+REXCVAR_DECLARE(bool, native_upload_pages);
+REXCVAR_DECLARE(int32_t, native_texture_budget_mb);
 
 namespace plume {
 #ifdef _WIN32
@@ -185,6 +187,8 @@ struct PlumeBackend {
   // windows.h in behind d3d12.h.
   std::unique_ptr<RenderInterface> render_interface;
   std::unique_ptr<RenderDevice> device;
+  std::unique_ptr<RenderPool> texture_pool;
+  std::unique_ptr<RenderPool> texture_upload_pool;
   std::unique_ptr<RenderCommandQueue> queue;
   std::unique_ptr<RenderSwapChain> swap_chain;
   std::vector<std::unique_ptr<RenderCommandSemaphore>> release_semaphores;
@@ -337,6 +341,7 @@ void WaitForSlot(FrameSlot& slot) {
     g_backend.queue->waitForCommandFence(slot.fence.get());
   }
   slot.submitted = false;
+  TextureUploadRetireSlot(static_cast<uint32_t>(&slot - g_slots));
   RetireThrough(slot.frame_index);
 
   // Only now are the timestamps this slot wrote guaranteed to have landed. Both
@@ -576,6 +581,14 @@ RenderDevice* PlumeDevice() {
   return g_ready.load(std::memory_order_acquire) ? g_backend.device.get() : nullptr;
 }
 
+RenderPool* PlumeTexturePool() {
+  return g_ready.load(std::memory_order_acquire) ? g_backend.texture_pool.get() : nullptr;
+}
+
+RenderPool* PlumeTextureUploadPool() {
+  return g_ready.load(std::memory_order_acquire) ? g_backend.texture_upload_pool.get() : nullptr;
+}
+
 RenderCommandQueue* PlumeQueue() {
   return g_ready.load(std::memory_order_acquire) ? g_backend.queue.get() : nullptr;
 }
@@ -796,6 +809,24 @@ bool InitPlumeBackend(void* window_handle, void* window_view) {
       g_backend.api_name, description.name, g_backend.swap_chain->getWidth(),
       g_backend.swap_chain->getHeight(), g_backend.swap_chain->getTextureCount(),
       vsync ? "on" : "off", g_present_wait ? "on" : "off (vsync will quantise the frame rate)");
+
+  // D3D12MA grows the default heap in the middle of a draw when a scene's
+  // textures first arrive. Reserve one block for discrete GPUs with room
+  // for it and let the allocator handle subsequent growth.
+  const int32_t budget = REXCVAR_GET(native_texture_budget_mb);
+  if (g_backend.api_name == "D3D12" && REXCVAR_GET(native_upload_pages) &&
+      (budget <= 0 || budget >= 128) && description.dedicatedVideoMemory >= (2ull << 30)) {
+    RenderPoolDesc pool{};
+    pool.heapType = RenderHeapType::DEFAULT;
+    pool.minBlockCount = 1;
+    g_backend.texture_pool = g_backend.device->createPool(pool);
+    // Upload buffers use a separate CPU-visible heap. A room can request
+    // many pages plus dedicated large atlases before the first slot retires.
+    // Reserve the first block here so the first busy draw needn't grow it.
+    pool.heapType = RenderHeapType::UPLOAD;
+    pool.allowOnlyBuffers = true;
+    g_backend.texture_upload_pool = g_backend.device->createPool(pool);
+  }
 
   g_ready.store(true, std::memory_order_release);
   return true;
@@ -1113,16 +1144,30 @@ void ShutdownPlumeBackend() {
   // is no longer waited on where it was submitted.
   // Before the lists its packets name go away.
   g_deferred.reset();
-  if (g_backend.queue)
+  if (g_backend.queue) {
     WaitForAllSlots();
+    // A size-triggered upload batch can reach the queue before its frame
+    // submits. If shutdown interrupted that frame, signal a final fence
+    // behind the copies before dropping the texture and staging resources.
+    if (TextureUploadSubmitted(g_slot)) {
+      auto tail = g_backend.queue->createCommandList();
+      tail->begin();
+      tail->end();
+      auto* fence = g_slots[g_slot].fence.get();
+      g_backend.queue->executeCommandLists(tail.get(), fence);
+      g_backend.queue->waitForCommandFence(fence);
+    }
+  }
   if (g_backend.swap_chain)
     g_backend.swap_chain->wait();
 
   SavePipelineCache(true);
   ShutdownGuestDraws();
   ShutdownTextureMirror();
+  g_backend.texture_upload_pool.reset();
   ShutdownGuestPipelines();
   ShutdownFrameTargets();
+  g_backend.texture_pool.reset();
   g_backend.framebuffers.clear();
   g_backend.release_semaphores.clear();
   g_backend.swap_chain.reset();

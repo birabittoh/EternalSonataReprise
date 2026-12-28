@@ -45,6 +45,8 @@ class PlumeUIDrawContext final : public rex::ui::AppUIDrawContext {
 // one-shot texture uploads; frame recording goes through the command list the
 // draw context carries.
 plume::RenderDevice* PlumeDevice();
+plume::RenderPool* PlumeTexturePool();
+plume::RenderPool* PlumeTextureUploadPool();
 plume::RenderCommandQueue* PlumeQueue();
 
 // Which blob format the backend's shaders have to be in. This is a property of
