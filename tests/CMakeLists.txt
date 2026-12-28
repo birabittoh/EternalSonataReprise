@@ -17,3 +17,10 @@ target_compile_features(pipeline_recipe_test PRIVATE cxx_std_20)
 
 add_test(NAME pipeline_recipe COMMAND pipeline_recipe_test)
 add_test(NAME prepare_content COMMAND prepare_content_test)
+
+find_package(Threads REQUIRED)
+add_executable(renderer_timing_test renderer_timing_test.cpp)
+target_include_directories(renderer_timing_test PRIVATE ../src/core)
+target_compile_features(renderer_timing_test PRIVATE cxx_std_20)
+target_link_libraries(renderer_timing_test PRIVATE Threads::Threads)
+add_test(NAME renderer_timing COMMAND renderer_timing_test)
