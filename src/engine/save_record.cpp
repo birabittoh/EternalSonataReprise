@@ -107,6 +107,7 @@ void CaptureSaveRecord() {
   SavePartyRecord(record);
   SaveRosterRecord(record);
   SaveScorePieceMarks(record);
+  SaveLocationRecord(record);
   std::lock_guard lock(g_mutex);
   g_captured = std::move(record);
 }

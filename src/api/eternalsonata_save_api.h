@@ -57,7 +57,7 @@ extern "C" {
 
 // Bumped whenever anything below changes meaning. Additive changes bump the
 // version; existing entry points keep their signature.
-#define ETERNALSONATA_SAVE_ABI_VERSION 1u
+#define ETERNALSONATA_SAVE_ABI_VERSION 2u
 
 // Event names on the mod registry bus. See the note at the top.
 #define ETERNALSONATA_SAVE_EVENT_STARTED "eternalsonata.save.started"
@@ -195,6 +195,27 @@ int EternalSonataSetPlayTime(int seconds);
 // negative error.
 int EternalSonataAddPlayTime(int seconds);
 
+// ---------------------------------------------------------------------------
+// Custom save location label (ABI version 2)
+// ---------------------------------------------------------------------------
+
+// Sets a UTF-8 location label for the next save made away from a save point
+// (while EternalSonataSetSaveAlwaysAllowed is enabled), for areas that have
+// no entry in the game's save_locations table. Pass NULL or "" to clear it.
+//
+// When a label is pending and the party is not at a save point, the host
+// records a reserved location id (240 + slot) in the slot header and stores
+// the label under `save.location_name` in the slot's reprise.txt, so both the
+// in-game Save/Load menu and the start screen's Saves page show it. When the
+// party is at a real save point, the game's own location id is kept untouched.
+// The pending label is consumed when the save starts; mods typically call this
+// from their `eternalsonata.save.started` handler.
+//
+// Returns ETERNALSONATA_SAVE_OK, ETERNALSONATA_SAVE_ERR_UNAVAILABLE before the
+// guest module is up, or ETERNALSONATA_SAVE_ERR_INVALID_ARGUMENT if the
+// sanitized label exceeds 95 bytes.
+int EternalSonataSetSaveLocationName(const char* name);
+
 typedef uint32_t (*EternalSonataSaveAbiVersionFn)(void);
 typedef int (*EternalSonataCanSaveFn)(void);
 typedef int (*EternalSonataSetSaveAlwaysAllowedFn)(int);
@@ -208,6 +229,7 @@ typedef int (*EternalSonataGetSaveDirectoryFn)(char*, int);
 typedef int (*EternalSonataGetPlayTimeFn)(void);
 typedef int (*EternalSonataSetPlayTimeFn)(int);
 typedef int (*EternalSonataAddPlayTimeFn)(int);
+typedef int (*EternalSonataSetSaveLocationNameFn)(const char*);
 
 #ifdef __cplusplus
 }  // extern "C"
