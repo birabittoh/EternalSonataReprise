@@ -166,6 +166,15 @@ python scripts/build.py --release
 
 Without `--release` the script builds RelWithDebInfo.
 
+For Android, set `ANDROID_NDK_HOME` and add `--android`, then package the APK
+with Gradle:
+
+```bash
+python scripts/build.py --android --release
+python scripts/gen-android-icon.py
+cd android && gradle assembleRelease
+```
+
 ## Contribution Policy
 
 AI-assisted contributions will be judged exactly like human-written ones.
