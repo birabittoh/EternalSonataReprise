@@ -40,8 +40,9 @@
 // persisted) in settings.cpp; declared here so the frame-driver hook can read it
 // cheaply.
 REXCVAR_DECLARE(std::string, frame_rate);
-REXCVAR_DEFINE_BOOL(native_present_pacing, false, "Eternal Sonata",
-                    "Pace fixed 60 FPS D3D12 presents with or without VSync. May add input latency.");
+REXCVAR_DEFINE_BOOL(native_present_pacing, true, "Eternal Sonata",
+                    "Show frames at even intervals on D3D12. Needs a frame rate of 30, 60 or adaptive. "
+                    "Off shows each frame as soon as it is ready.");
 REXCVAR_DECLARE(std::string, fast_forward_button);
 REXCVAR_DECLARE(double, fast_forward_max_speed);
 REXCVAR_DECLARE(bool, frame_debug);
@@ -1627,15 +1628,27 @@ REX_HOOK_RAW(sub_8210AAD8) {
   // everything the guest did before reaching here. Both halves are guest CPU
   // work; the split only says which half to go looking in.
   using Target = eternalsonata::ScopedPresentTarget;
-  static thread_local Target::Time next_swap{};
-  const bool pace = REXCVAR_GET(native_present_pacing) && !turbo && fps == 60 &&
-                    REXCVAR_GET(frame_rate) == "60";
+  static thread_local Target::Time frame_start{};
+  static thread_local eternalsonata::PresentHold hold;
+  // "unlocked" is left out by name: its title and save screens still run at 60.
+  const std::string& rate_mode = REXCVAR_GET(frame_rate);
+  const bool pace = REXCVAR_GET(native_present_pacing) && !turbo && fps != 0 &&
+                    rate_mode != "unlocked" && rate_mode != "0";
   const auto present_start = std::chrono::steady_clock::now();
   {
-    Target target(pace ? next_swap : Target::Time{});
+    const bool timed = pace && frame_start != Target::Time{};
+    if (timed) {
+      // Taken before the present, whose own waits must not lengthen the hold.
+      hold.Note(present_start - frame_start,
+                std::chrono::duration_cast<Target::Time::duration>(
+                    std::chrono::duration<double>(1.0 / fps)));
+    } else {
+      hold.Reset();
+    }
+    Target target(timed ? frame_start + hold.Get() : Target::Time{});
     __imp__sub_8210AAD8(ctx, base);
   }
-  next_swap = {};
+  frame_start = {};
   eternalsonata::GuestProfilerNotePresent(uint64_t(
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
                                                            present_start)
@@ -1664,11 +1677,11 @@ REX_HOOK_RAW(sub_8210AAD8) {
     g_frame_measured = false;  // Turbo frames say nothing about the normal rate.
   } else {
     const auto end = LimitFrame(fps ? double(fps) : kWallCeilingFps);
-    // The deadline belongs to the next tick. A short offset gives the GPU
-    // time to finish while the following simulation step begins. It changes
-    // only the D3D12 swap. A late submission can present immediately.
+    // The deadline ends the frame starting now. Measuring from the schedule
+    // rather than the clock keeps the limiter's overshoot out of the swap.
     if (pace)
-      next_swap = end + std::chrono::microseconds(4000);
+      frame_start = end - std::chrono::duration_cast<Target::Time::duration>(
+                              std::chrono::duration<double>(1.0 / fps));
   }
   if (wall) {
     WallClockTick(base);

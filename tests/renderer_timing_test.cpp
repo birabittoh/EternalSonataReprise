@@ -81,6 +81,25 @@ void TestTargets() {
   CHECK(Target::Take() == Time{});
   std::puts("PASS: disabled, skipped, nested, cross-thread and single-use targets");
 }
+
+void TestHold() {
+  using namespace std::chrono_literals;
+  PresentHold hold;
+  hold.Note(5ms, 33ms);
+  CHECK(hold.Get() == 13ms);
+  hold.Note(10ms, 33ms);  // A slower frame lengthens it at once.
+  CHECK(hold.Get() == 18ms);
+  hold.Note(5ms, 33ms);  // A faster one shortens it gradually.
+  CHECK(hold.Get() < 18ms && hold.Get() > 17ms);
+  for (int i = 0; i < 1000; ++i)
+    hold.Note(5ms, 33ms);
+  CHECK(hold.Get() == 13ms);
+  hold.Note(500ms, 16ms);  // A hitch cannot push it past the next frame.
+  CHECK(hold.Get() == 20ms);
+  hold.Reset();
+  CHECK(hold.Get() == 0ms);
+  std::puts("PASS: hold follows recent frames within its cap");
+}
 }  // namespace
 
 int main() {
@@ -88,4 +107,5 @@ int main() {
   TestTimedPresent();
 #endif
   TestTargets();
+  TestHold();
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <utility>
 
@@ -22,6 +23,28 @@ class ScopedPresentTarget {
  private:
   inline static thread_local Time current_{};
   Time previous_;
+};
+
+// How long after its start a frame is shown: long enough for the slowest recent
+// frame, so a PC that finishes early does not pay for a hold it has no use for.
+class PresentHold {
+ public:
+  using Duration = std::chrono::steady_clock::duration;
+
+  // `ready` is how long the frame took to reach its present.
+  void Note(Duration ready, Duration period) {
+    hold_ = std::min(std::max(hold_ - kDecay, ready + kGpuMargin), period + kMaxOverrun);
+  }
+  Duration Get() const { return hold_; }
+  void Reset() { hold_ = {}; }
+
+ private:
+  // Room for recording the present and for the GPU to finish.
+  static constexpr Duration kGpuMargin = std::chrono::milliseconds(8);
+  static constexpr Duration kMaxOverrun = std::chrono::milliseconds(4);
+  // Per frame, slow enough that shortening the hold cannot be seen.
+  static constexpr Duration kDecay = std::chrono::microseconds(20);
+  Duration hold_{};
 };
 
 }  // namespace eternalsonata
