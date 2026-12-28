@@ -124,10 +124,11 @@ std::array<int, kSettingCount> g_snapshot{};
 // first live frame applies the configured built-in voice, then later byte
 // changes are choices made through the game's Options row.
 bool g_voice_guest_synced = false;
-// Set for the length of one of the game's own settings resets (see the hooks at
-// the end of this file), so Tick does not take the factory default they write
-// into the Voice byte for a choice the player made.
-bool g_voice_reset_active = false;
+// How many of the game's own settings resets are running (see the hooks at the
+// end of this file), so Tick does not take the factory default they write into
+// the Voice byte for a choice the player made. A count, because sub_821DD4D0
+// calls sub_820FDFC0 and then writes the default again.
+int g_voice_resets_active = 0;
 
 rex::memory::Memory* Mem() { return g_runtime ? g_runtime->memory() : nullptr; }
 
@@ -428,7 +429,7 @@ void Tick() {
         reload_voice = true;
       }
       g_voice_guest_synced = true;
-    } else if (configured_byte >= 0 && !g_voice_reset_active &&
+    } else if (configured_byte >= 0 && g_voice_resets_active == 0 &&
                ReadGuestByte(kVoiceLanguage) != configured_byte) {
       guest_voice_index = VoiceLanguageIndexForGuestByte(ReadGuestByte(kVoiceLanguage));
     }
@@ -508,16 +509,16 @@ void NotifyGameSettingsSaveLoaded() {
 namespace {
 
 template <typename Call>
-void AroundSettingsReset(u8* base, const char* name, Call call) {
+void AroundSettingsReset(const char* name, Call call) {
   {
     std::lock_guard<std::mutex> lock(eternalsonata::g_mutex);
-    eternalsonata::g_voice_reset_active = true;
+    ++eternalsonata::g_voice_resets_active;
   }
   call();
   bool reload = false;
   {
     std::lock_guard<std::mutex> lock(eternalsonata::g_mutex);
-    eternalsonata::g_voice_reset_active = false;
+    --eternalsonata::g_voice_resets_active;
     const int configured = eternalsonata::VoiceLanguageIndex();
     const int byte = eternalsonata::VoiceLanguageGuestByte(configured);
     if (byte >= 0 && eternalsonata::BlockReadable() &&
@@ -531,7 +532,6 @@ void AroundSettingsReset(u8* base, const char* name, Call call) {
   if (reload) {
     eternalsonata::RequestVoiceBankReload();
   }
-  (void)base;
 }
 
 }  // namespace
@@ -542,19 +542,19 @@ REX_EXTERN(__imp__sub_821DD4D0);
 REX_EXTERN(__imp__sub_820FDFC0);
 
 REX_HOOK_RAW(sub_821E5A38) {
-  AroundSettingsReset(base, "sub_821E5A38", [&] { __imp__sub_821E5A38(ctx, base); });
+  AroundSettingsReset("sub_821E5A38", [&] { __imp__sub_821E5A38(ctx, base); });
 }
 
 REX_HOOK_RAW(sub_821E5F58) {
-  AroundSettingsReset(base, "sub_821E5F58", [&] { __imp__sub_821E5F58(ctx, base); });
+  AroundSettingsReset("sub_821E5F58", [&] { __imp__sub_821E5F58(ctx, base); });
 }
 
 REX_HOOK_RAW(sub_821DD4D0) {
-  AroundSettingsReset(base, "sub_821DD4D0", [&] { __imp__sub_821DD4D0(ctx, base); });
+  AroundSettingsReset("sub_821DD4D0", [&] { __imp__sub_821DD4D0(ctx, base); });
 }
 
 REX_HOOK_RAW(sub_820FDFC0) {
-  AroundSettingsReset(base, "sub_820FDFC0", [&] { __imp__sub_820FDFC0(ctx, base); });
+  AroundSettingsReset("sub_820FDFC0", [&] { __imp__sub_820FDFC0(ctx, base); });
 }
 
 // ---------------------------------------------------------------------------
