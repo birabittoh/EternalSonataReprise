@@ -849,6 +849,13 @@ uint32_t GuestPipelineSamples(const GuestPipeline* pipeline) {
   return pipeline != nullptr ? pipeline->key.samples : 1;
 }
 
+bool GuestPipelineNeedsAlphaCutout(const GuestPipeline* pipeline, const GuestRenderState& state) {
+  // Blended draws already hide their transparent texels, and a cutout would
+  // erase the faint ones.
+  return pipeline != nullptr && pipeline->key.samples == 1 && (pipeline->key.targets & 1u) != 0 &&
+         state.valid && state.alpha_to_mask_enabled && !state.blend_enabled;
+}
+
 void GuestPipelineShaderSlots(const GuestPipeline* pipeline, int* vertex_slot, int* pixel_slot) {
   if (vertex_slot)
     *vertex_slot = pipeline != nullptr ? int(pipeline->key.vertex_slot) : -1;
@@ -934,7 +941,7 @@ const GuestPipeline* AcquireGuestPipeline(const PipelineRequest& request) {
   // RB_COLORCONTROL alpha_to_mask_enable, which only means anything with
   // samples to mask.
   key.alpha_to_coverage = request.samples > 1 && request.has_color_target &&
-                                  request.state.valid && (request.state.color_control & 0x10u) != 0
+                                  request.state.valid && request.state.alpha_to_mask_enabled
                               ? 1u
                               : 0u;
   key.declaration_identity = request.declaration->identity;

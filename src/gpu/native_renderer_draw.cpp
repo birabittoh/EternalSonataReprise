@@ -2815,7 +2815,13 @@ bool RecordGuestDraw(const GuestDrawCall& call) {
   // arena, and this changes far less often than it is read.
   const bool point_list = call.primitive_type == 1;
   uint32_t draw_state[kDrawStateWords] = {};
-  const uint32_t alpha_func = alpha_enabled ? uint32_t(call.state.alpha_func) : 7u;  // 7 is ALWAYS
+  uint32_t alpha_func = alpha_enabled ? uint32_t(call.state.alpha_func) : 7u;  // 7 is ALWAYS
+  float alpha_ref = call.state.alpha_ref;
+  if (alpha_func == 7u && GuestPipelineNeedsAlphaCutout(call.pipeline, call.state)) {
+    // Half coverage, about where 2x multisampling keeps its first sample.
+    alpha_func = uint32_t(GuestCompare::kGreaterEqual);
+    alpha_ref = 0.5f;
+  }
   const uint32_t param_gen = point_list && call.state.param_gen_enabled ? 1u : 0u;
   const float point_ndc[2] = {target_scale_x * clip_scale_x / width,
                               target_scale_y * clip_scale_y / height};
@@ -2830,7 +2836,7 @@ bool RecordGuestDraw(const GuestDrawCall& call) {
       point_size_from_vertex = 1u;
   }
   draw_state[0] = alpha_func;
-  std::memcpy(&draw_state[1], &call.state.alpha_ref, 4);
+  std::memcpy(&draw_state[1], &alpha_ref, 4);
   draw_state[2] = call.state.param_gen_pos;
   draw_state[3] = param_gen;
   std::memcpy(&draw_state[4], &call.state.point_diameter_x, 4);

@@ -29,12 +29,13 @@ void Write(const fs::path& p, const std::string& s) {
   fs::create_directories(p.parent_path());
   std::ofstream(p, std::ios::binary) << s;
 }
-int Command(std::vector<std::string> args) {
+int Command(std::vector<std::string> args, std::string* printed = nullptr) {
   std::vector<char*> argv;
   for (auto& arg : args) argv.push_back(arg.data());
   std::ostringstream out, err;
   const int result = eternalsonata::PrepareContentCommand(int(argv.size()), argv.data(), out, err);
   if (result == 1) std::cerr << err.str();
+  if (printed) *printed = out.str();
   return result;
 }
 }
@@ -248,6 +249,75 @@ int main() {
   assert(Command({"game", "--prepare-content", "--source", std::string(u.begin(), u.end()),
                   "--destination", std::string(d.begin(), d.end())}) == 0);
   assert(Text(unicode / "original.txt") == "original");
+
+  // RecompLauncher's two games: each console's copy in a folder of its own.
+  {
+    const auto games = base / "install" / "games";
+    const auto g = games.u8string(), s = source.u8string();
+    const std::string to = "--destination=" + std::string(g.begin(), g.end());
+    const std::string from(s.begin(), s.end());
+    const std::string done = ".eternalsonata-games", header = "EternalSonataReprise games v1\n";
+    std::string printed;
+    // Nothing set up yet: the copy is needed.
+    assert(Command({"game", "--prepare-content", "--per-console", to}) == 1);
+    assert(!fs::exists(games / done));
+    source_id = "360-pal";
+    assert(Command({"game", "--prepare-content", "--per-console", "--source-360=" + from, to}) == 0);
+    assert(Text(games / "360" / "index.vmtoc") == "ready" && !fs::exists(games / "ps3"));
+    assert(Text(games / done) == header + "360\n");
+    Write(games / "360" / "kept.txt", "kept");
+    // The other console's copy is refused for this game, and nothing changes.
+    int before = installs;
+    assert(Command({"game", "--prepare-content", "--per-console", "--source-ps3=" + from, to},
+                   &printed) == 1);
+    assert(printed.find("wrong-input ps3 ") != std::string::npos);
+    assert(installs == before && !fs::exists(games / "ps3"));
+    source_id = "ps3-usa";
+    assert(Command({"game", "--prepare-content", "--per-console", "--source-360=" + from, to},
+                   &printed) == 1);
+    assert(printed.find("wrong-input x360 ") != std::string::npos);
+    unknown_source = true;
+    assert(Command({"game", "--prepare-content", "--per-console", "--source-ps3=" + from, to},
+                   &printed) == 1);
+    assert(printed.find("wrong-input ps3 ") != std::string::npos);
+    unknown_source = false;
+    assert(installs == before);
+    // Setting up the PS3 copy leaves the Xbox 360 one as it is.
+    assert(Command({"game", "--prepare-content", "--per-console", "--source-ps3=" + from, to}) == 0);
+    assert(installs == before + 1 && Text(games / "ps3" / "index.vmtoc") == "ready");
+    assert(Text(games / "360" / "kept.txt") == "kept");
+    assert(Text(games / done) == header + "360\nps3\n");
+    // The rerun after an update, without a copy: nothing is copied, and the
+    // marker is written again.
+    Write(games / done, "stale");
+    before = installs;
+    assert(Command({"game", "--prepare-content", "--per-console", to}, &printed) == 0);
+    assert(installs == before && Text(games / done) == header + "360\nps3\n");
+    assert(printed.find("progress 1.000 Already set up") != std::string::npos);
+    assert(!fs::exists(games / (done + ".tmp")));
+    // The same copy again copies nothing either.
+    assert(Command({"game", "--prepare-content", "--per-console", "--source-ps3=" + from, to}) == 0);
+    assert(installs == before);
+    // Content an update can no longer play needs the copy again.
+    dirty_output = true;
+    assert(Command({"game", "--prepare-content", "--per-console", to}) == 1);
+    dirty_output = false;
+    // A killed setup of one console is undone without the copy.
+    fs::rename(games / "ps3", games / "ps3.moved");
+    Write(games / "ps3.preparing" / ".eternalsonata-content", owner);
+    fs::rename(games / "ps3.moved", games / "ps3.preparing" / "old");
+    assert(Command({"game", "--prepare-content", "--per-console", to}) == 0);
+    assert(fs::exists(games / "ps3" / "index.vmtoc") && !fs::exists(games / "ps3.preparing"));
+    // Content prepared straight into the destination is not either console's.
+    const auto flat = dest.u8string();
+    assert(Command({"game", "--prepare-content", "--per-console",
+                    "--destination=" + std::string(flat.begin(), flat.end())}) == 1);
+    assert(Command({"game", "--prepare-content", "--per-console", "--source=" + from, to}) == 2);
+    assert(Command({"game", "--prepare-content", "--source-360=" + from, "--source-ps3=" + from,
+                    to}) == 2);
+    assert(Command({"game", "--prepare-content", "--source-360=", to}) == 2);
+    source_id.clear();
+  }
   // Only remove the unique directory created by this invocation.
   fs::remove_all(base);
   std::cout << "Content preparation transaction checks passed (" << installs << " installer calls).\n";

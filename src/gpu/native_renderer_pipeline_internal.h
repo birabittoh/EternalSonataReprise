@@ -108,6 +108,10 @@ void GuestPipelineShaderSlots(const GuestPipeline* pipeline, int* vertex_slot, i
 // to match.
 uint32_t GuestPipelineSamples(const GuestPipeline* pipeline);
 
+// Whether the draw asks for alpha to mask but its pipeline has a single sample,
+// leaving the cutout to the pixel shader's alpha test.
+bool GuestPipelineNeedsAlphaCutout(const GuestPipeline* pipeline, const GuestRenderState& state);
+
 // The guest register values this pipeline was built from, as the key kept them.
 // Diagnostic: the draw path already has the pipeline in hand, so this avoids
 // re-reading the register shadows to ask what state a draw runs under.

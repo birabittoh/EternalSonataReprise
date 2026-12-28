@@ -33,6 +33,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__linux__)
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <cerrno>
 #endif
 
 #include "native_renderer.h"
@@ -46,6 +51,7 @@
 #include "texture_upload_arena.h"
 
 REXCVAR_DECLARE(int32_t, native_texture_budget_mb);
+REXCVAR_DECLARE(bool, native_readable_probe);
 REXCVAR_DEFINE_BOOL(native_upload_pages, true, "Eternal Sonata",
                     "Reuse D3D12 upload pages and reserve texture and upload heaps at startup.");
 
@@ -96,6 +102,47 @@ uint32_t Log2Ceil(uint32_t value) {
   return n;
 }
 
+#ifdef __linux__
+// rex::memory::QueryProtect reads and parses /proc/self/maps on every call,
+// about 70 us with the ~760 mappings this title runs with, and the mirror asks
+// several times per decoded texture. process_vm_readv on our own pid answers
+// the same question from the kernel: it honours each page's host protection and
+// reports a fault as an error instead of a signal. Protection is per page, so
+// one byte per page is enough.
+//
+// False when the call itself is unavailable (a seccomp filter, or a kernel built
+// without it), which says nothing about the pages.
+bool ProbeReadableBytes(const uint8_t* start, uint64_t bytes, uint64_t& readable) {
+  static const uint64_t page = uint64_t(sysconf(_SC_PAGESIZE));
+  static const pid_t self = getpid();
+  const uint64_t begin = uint64_t(reinterpret_cast<uintptr_t>(start));
+  const uint64_t end = begin + bytes;
+  constexpr size_t kBatch = 512;
+  uint8_t sink[kBatch];
+  iovec local = {sink, kBatch};
+  iovec remote[kBatch];
+  uint64_t cursor = begin & ~(page - 1);
+  while (cursor < end) {
+    size_t count = 0;
+    for (uint64_t at = cursor; at < end && count < kBatch; at += page, ++count)
+      remote[count] = {reinterpret_cast<void*>(uintptr_t(at)), 1};
+    local.iov_len = count;
+    // A partial transfer stops at the first iovec it cannot read, which is the
+    // first unreadable page.
+    const ssize_t read = process_vm_readv(self, &local, 1, remote, count, 0);
+    if (read < 0 && errno != EFAULT)
+      return false;
+    const uint64_t readable_pages = read < 0 ? 0 : uint64_t(read);
+    cursor += readable_pages * page;
+    if (readable_pages < count)
+      break;
+  }
+  const uint64_t readable_end = std::min(cursor, end);
+  readable = readable_end > begin ? readable_end - begin : 0;
+  return true;
+}
+#endif
+
 // Is the whole of [start, start + bytes) readable?
 //
 // A fetch constant is guest state, and a stage can hold one that points at
@@ -115,6 +162,11 @@ uint64_t GuestRangeReadableBytes(const uint8_t* start, uint64_t bytes) {
 #ifdef _WIN32
   return texture_pages::ReadableBytes(start, bytes);
 #else
+#ifdef __linux__
+  uint64_t readable = 0;
+  if (REXCVAR_GET(native_readable_probe) && ProbeReadableBytes(start, bytes, readable))
+    return readable;
+#endif
   const uint8_t* cursor = start;
   const uint8_t* end = start + bytes;
   while (cursor < end) {

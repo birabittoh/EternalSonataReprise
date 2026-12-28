@@ -113,6 +113,9 @@ def compute_codegen_hash(manifest, manifest_path):
 VULKAN_RUNTIME_DIR = "vulkan"
 
 
+ANDROID_JNI_DIR = os.path.join("android", "app", "jniLibs", "arm64-v8a")
+
+
 def lib_extension():
     # macOS shared libraries are .dylib, not .so. Treating them as .so meant the
     # SDK runtime libraries were neither deployed next to the built binary nor
@@ -123,6 +126,56 @@ def lib_extension():
     if platform.system() == "Darwin":
         return ".dylib"
     return ".so"
+
+
+def ndk_dir():
+    ndk = os.environ.get("ANDROID_NDK_HOME")
+    if not ndk:
+        print("error: --android needs ANDROID_NDK_HOME set to the Android NDK", file=sys.stderr)
+        sys.exit(1)
+    if not os.path.exists(os.path.join(ndk, "build", "cmake", "android.toolchain.cmake")):
+        print(f"error: no Android NDK at '{ndk}'", file=sys.stderr)
+        sys.exit(1)
+    return ndk.replace("\\", "/")
+
+
+def use_host_rexglue(rexglue, android_sdk_dir):
+    """Ninja re-invokes codegen through the target SDK's rexglue, which is an
+    arm64 binary, so put the host one in its place."""
+    bin_dir = os.path.join(android_sdk_dir, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    # CMake looks for the extensionless name, while cmd.exe only resolves it
+    # when the .exe is there too.
+    for name in {"rexglue", os.path.basename(rexglue)}:
+        dst = os.path.join(bin_dir, name)
+        print(f"+ cp {rexglue} {dst}")
+        shutil.copy2(rexglue, dst)
+
+
+def host_sdk_env(sdk_dir):
+    """Environment in which the copied host rexglue finds its runtime library."""
+    env = os.environ.copy()
+    dirs = [os.path.abspath(os.path.join(sdk_dir, d)) for d in ("bin", "lib")]
+    var = "PATH" if platform.system() == "Windows" else "LD_LIBRARY_PATH"
+    if env.get(var):
+        dirs.append(env[var])
+    env[var] = os.pathsep.join(dirs)
+    return env
+
+
+def stage_android_libs(build_dir):
+    """Copy the built libraries where Gradle packages them from."""
+    os.makedirs(ANDROID_JNI_DIR, exist_ok=True)
+    # Release and RelWithDebInfo runtimes have different names, and the app
+    # would load a leftover of the other one.
+    for name in os.listdir(ANDROID_JNI_DIR):
+        if name.startswith(("librexruntime", "libTracyClient")):
+            os.remove(os.path.join(ANDROID_JNI_DIR, name))
+    for name in sorted(os.listdir(build_dir)):
+        if name.endswith(".so") and not name.startswith("librexgpu-"):
+            src = os.path.join(build_dir, name)
+            print(f"+ cp {src} {ANDROID_JNI_DIR}")
+            shutil.copy2(src, ANDROID_JNI_DIR)
 
 
 def do_package(name, project_name, is_windows):
@@ -176,6 +229,8 @@ def parse_args():
     p.add_argument("--sdk-dir", default="sdk", help="Path to the ReXGlue SDK (default: sdk)")
     p.add_argument("--package", metavar="NAME", help="Package built output into NAME.zip (Windows) or NAME.tar.gz (Linux); skips the build")
     p.add_argument("--release", action="store_true", help="Build an optimized release without debug symbols (uses the release CMake preset); default is RelWithDebInfo")
+    p.add_argument("--android", action="store_true", help=f"Cross-compile for Android (arm64) and stage the libraries into {ANDROID_JNI_DIR} for Gradle; needs ANDROID_NDK_HOME")
+    p.add_argument("--android-sdk-dir", default=os.path.join("sdk", "android-arm64"), help="Path to the Android ReXGlue SDK, used with --android (default: sdk/android-arm64)")
     p.add_argument("--force-codegen", action="store_true", help="Force codegen even if inputs are unchanged")
     p.add_argument("--strict-codegen", action="store_true", help="Abort the build if codegen returns a non-zero exit code")
     return p.parse_args()
@@ -206,12 +261,20 @@ def main():
         do_package(args.package, project_name, is_windows)
         return
 
+    ndk = ndk_dir() if args.android else None
+
     sdk_dir = args.sdk_dir
     rexglue = os.path.join(sdk_dir, "bin", "rexglue.exe" if is_windows else "rexglue")
 
     if not os.path.exists(rexglue):
         print(f"SDK not found at '{sdk_dir}' — downloading pinned version...")
         run([sys.executable, os.path.join(script_dir, "download-sdk.py"), os.path.abspath(sdk_dir), "--pinned"])
+
+    android_sdk_dir = os.path.abspath(args.android_sdk_dir).replace("\\", "/")
+    if args.android and not os.path.isdir(os.path.join(android_sdk_dir, "lib")):
+        print(f"Android SDK not found at '{android_sdk_dir}', downloading pinned version...")
+        run([sys.executable, os.path.join(script_dir, "download-sdk.py"), android_sdk_dir,
+             "--pinned", "--platform", "android-arm64"])
 
     xex_path = manifest["entrypoint"]["file_path"]
 
@@ -222,24 +285,31 @@ def main():
     check_deps()
 
     build_type = "release" if args.release else "relwithdebinfo"
-    preset = detect_preset(build_type)
+    preset = f"android-arm64-{build_type}" if args.android else detect_preset(build_type)
     exe_name = f"{project_name}.exe" if is_windows else project_name
-    build_output = os.path.join("out", "build", preset, exe_name)
+    build_dir = os.path.join("out", "build", preset)
+    build_output = os.path.join(build_dir, exe_name)
 
-    cxx_compiler = find_clangxx()
-
-    cmake_configure_args = [
-        f"-DCMAKE_PREFIX_PATH={sdk_dir}",
-        f"-DCMAKE_CXX_COMPILER={cxx_compiler}",
-        f"-DPython3_EXECUTABLE={sys.executable}",
-    ]
+    cmake_configure_args = [f"-DPython3_EXECUTABLE={sys.executable}"]
+    if args.android:
+        cmake_configure_args += [
+            f"-DCMAKE_ANDROID_NDK={ndk}",
+            f"-DCMAKE_PREFIX_PATH={android_sdk_dir}",
+            f"-DCMAKE_FIND_ROOT_PATH={android_sdk_dir}",
+        ]
+    else:
+        cmake_configure_args += [
+            f"-DCMAKE_PREFIX_PATH={sdk_dir}",
+            f"-DCMAKE_CXX_COMPILER={find_clangxx()}",
+        ]
     if shutil.which("sccache"):
         cmake_configure_args += [
             "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache",
         ]
 
     lib_suffix = lib_extension()
-    to_remove = [exe_name] + [f for f in os.listdir(".") if f.endswith(lib_suffix)]
+    to_remove = [] if args.android else \
+        [exe_name] + [f for f in os.listdir(".") if f.endswith(lib_suffix)]
     for name in to_remove:
         if os.path.isfile(name):
             print(f"+ rm {name}")
@@ -273,8 +343,17 @@ def main():
         with open(stamp_path, "w") as f:
             f.write(new_hash)
 
+    build_env = None
+    if args.android:
+        use_host_rexglue(rexglue, android_sdk_dir)
+        build_env = host_sdk_env(sdk_dir)
+
     run(["cmake", "--preset", preset] + cmake_configure_args)
-    run(["cmake", "--build", "--preset", preset, "--parallel", str(os.cpu_count() or 1)])
+    run(["cmake", "--build", "--preset", preset, "--parallel", str(os.cpu_count() or 1)], env=build_env)
+
+    if args.android:
+        stage_android_libs(build_dir)
+        return  # the APK is Gradle's (android/)
 
     print(f"+ cp {build_output} {exe_name}")
     shutil.copy2(build_output, exe_name)
@@ -293,7 +372,6 @@ def main():
     # libs (rexruntime, TracyClient, ...) next to the exe inside the build
     # dir on every platform, so they just need to follow the exe out like
     # the shader packs above.
-    build_dir = os.path.join("out", "build", preset)
     lib_suffix = lib_extension()
     for name in os.listdir(build_dir):
         # GPU plugins are never loaded (src/gpu/native_renderer.h); older

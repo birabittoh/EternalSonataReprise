@@ -105,9 +105,11 @@ GuestRenderState ReadGuestRenderState(uint8_t* base, uint32_t device) {
   // RB_COLOR_MASK: four bits per target, RGBA from bit 0.
   state.write_mask = state.color_mask & 0xFu;
 
-  // RB_COLORCONTROL: alpha_func +0 (3 bits), alpha_test_enable +3.
+  // RB_COLORCONTROL: alpha_func +0 (3 bits), alpha_test_enable +3,
+  // alpha_to_mask_enable +4.
   state.alpha_func = GuestCompare(state.color_control & 7u);
   state.alpha_test_enabled = ((state.color_control >> 3) & 1u) != 0;
+  state.alpha_to_mask_enabled = ((state.color_control >> 4) & 1u) != 0;
 
   // SQ_PROGRAM_CNTL: param_gen +18. SQ_CONTEXT_MISC: param_gen_pos +8, a byte.
   const uint32_t program_cntl = REX_LOAD_U32(device + Reg2180(0x2180));

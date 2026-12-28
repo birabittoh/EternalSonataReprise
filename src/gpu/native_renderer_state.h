@@ -114,6 +114,7 @@ struct GuestRenderState {
   // ext/KryptonRecomp/xenos_hlsl.py and its upload in native_renderer_draw.cpp.
   uint32_t color_control = 0;
   bool alpha_test_enabled = false;
+  bool alpha_to_mask_enabled = false;
   GuestCompare alpha_func = GuestCompare::kAlways;
   float alpha_ref = 0.0f;
 

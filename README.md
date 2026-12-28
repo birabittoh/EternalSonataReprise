@@ -57,7 +57,8 @@ update_data_root = "update"    # extracted title update files (default: update)
 
 Desktop releases include a `recomplauncher.json` manifest for direct play,
 launcher settings, content preparation and save backups. Select your own Xbox
-360 or PS3 disc image or extracted folder in RecompLauncher; it prepares a
+360 or PS3 disc image or extracted folder in RecompLauncher, which lists the
+two versions as one game in two editions; it prepares a
 separate copy without changing your dump. See [the integration guide](docs/recomplauncher.md)
 for supported formats, verification and the headless command.
 
@@ -165,6 +166,15 @@ python scripts/build.py --release
 ```
 
 Without `--release` the script builds RelWithDebInfo.
+
+For Android, set `ANDROID_NDK_HOME` and add `--android`, then package the APK
+with Gradle:
+
+```bash
+python scripts/build.py --android --release
+python scripts/gen-android-icon.py
+cd android && gradle assembleRelease
+```
 
 ## Contribution Policy
 

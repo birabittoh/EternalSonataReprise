@@ -332,32 +332,135 @@ std::string PrepareContent(const fs::path& source_path, const fs::path& destinat
   }
 }
 
+namespace {
+// RecompLauncher lists the Xbox 360 and PS3 copies as two games of one
+// release. Each is prepared into a folder of its own under the destination.
+struct Console {
+  const char* flag;
+  const char* input;
+  const char* folder;
+  const char* release_prefix;
+  const char* refusal;
+};
+constexpr Console kConsoles[] = {
+    {"--source-360", "x360", "360", "360-",
+     "This is a PS3 copy of the game. Set it up in the PS3 version instead."},
+    {"--source-ps3", "ps3", "ps3", "ps3-",
+     "This is an Xbox 360 copy of the game. Set it up in the Xbox 360 version instead."},
+};
+// Written again after every successful run with --per-console, so the
+// launcher sees the run finish.
+constexpr const char* kConsolesMarker = ".eternalsonata-games";
+constexpr const char* kConsolesText = "EternalSonataReprise games v1\n";
+
+std::string WriteConsolesMarker(const fs::path& destination) {
+  std::string text = kConsolesText;
+  std::error_code ec;
+  for (const Console& console : kConsoles)
+    if (fs::is_directory(destination / console.folder, ec)) text += std::string(console.folder) + '\n';
+  const fs::path marker = destination / kConsolesMarker;
+  fs::path temporary = marker;
+  temporary += ".tmp";
+  {
+    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+    file << text;
+    file.close();
+    if (!file) return "Could not record the prepared content.";
+  }
+  fs::rename(temporary, marker, ec);
+  if (ec) {
+    fs::remove(marker, ec);
+    fs::rename(temporary, marker, ec);
+  }
+  return ec ? "Could not record the prepared content." : "";
+}
+
+// With a copy: only its own console's copy, into that console's folder.
+// Without one: every console folder present must still be complete.
+int PreparePerConsole(const Console* console, const fs::path& source,
+                      const fs::path& destination, std::ostream& out, std::ostream& err) {
+  std::string error;
+  if (console) {
+    SourceInfo info;
+    try {
+      info = IdentifySource(Utf8(source));
+    } catch (const std::exception& e) {
+      info.error = e.what();
+    }
+    std::string wrong = info.error;
+    if (wrong.empty() && info.id.empty())
+      wrong = "This copy could not be identified as a supported Eternal Sonata release.";
+    else if (wrong.empty() && !info.id.starts_with(console->release_prefix))
+      wrong = console->refusal;
+    if (!wrong.empty()) {
+      out << "wrong-input " << console->input << ' ' << OneLine(wrong) << std::endl;
+      err << OneLine(wrong) << std::endl;
+      return 1;
+    }
+    error = PrepareContent(source, destination / console->folder, out);
+  } else {
+    bool any = false;
+    for (const Console& each : kConsoles) {
+      const fs::path folder = destination / each.folder;
+      fs::path transaction = folder;
+      transaction += ".preparing";
+      std::error_code ec;
+      if (!fs::exists(fs::symlink_status(folder, ec)) &&
+          !fs::exists(fs::symlink_status(transaction, ec)))
+        continue;
+      any = true;
+      error = PrepareContent({}, folder, out);
+      if (!error.empty()) break;
+    }
+    if (!any) error = "Your copy of the game is needed to set it up again.";
+  }
+  if (error.empty()) error = WriteConsolesMarker(destination);
+  if (!error.empty()) { err << OneLine(error) << std::endl; return 1; }
+  return 0;
+}
+}  // namespace
+
 int PrepareContentCommand(int argc, char** argv, std::ostream& out, std::ostream& err) {
   bool requested = false;
   for (int i = 1; i < argc; ++i) requested |= std::string_view(argv[i]) == "--prepare-content";
   if (!requested) return -1;
   fs::path source, destination;
+  // --source-360 or --source-ps3, which RecompLauncher passes for one game.
+  const Console* console = nullptr;
+  bool per_console = false;
   bool invalid = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "--prepare-content") continue;
+    if (arg == "--per-console") { per_console = true; continue; }
     // Also --source=<path>, which a launcher can leave out as one argument.
     const size_t equals = arg.find('=');
     const std::string_view name = arg.substr(0, equals);
-    if ((name == "--source" || name == "--destination") &&
+    const Console* named = nullptr;
+    for (const Console& each : kConsoles)
+      if (name == each.flag) named = &each;
+    if ((name == "--source" || name == "--destination" || named) &&
         (equals != std::string_view::npos || i + 1 < argc)) {
-      fs::path& value = name == "--source" ? source : destination;
+      fs::path& value = name == "--destination" ? destination : source;
       const std::string_view text =
           equals != std::string_view::npos ? arg.substr(equals + 1) : std::string_view(argv[++i]);
       if (!value.empty() || text.empty() || text.starts_with("--")) { invalid = true; break; }
       value = FromUtf8(text);
+      if (named) console = named;
     } else { invalid = true; break; }
   }
+  if (console) per_console = true;
+  // --source goes straight into the destination; the console sources only
+  // with --per-console.
+  if (per_console && !source.empty() && !console) invalid = true;
   // Without --source, only content prepared earlier is checked.
   if (invalid || destination.empty()) {
-    err << "Usage: --prepare-content [--source <disc-or-folder>] --destination <managed-folder>\n";
+    err << "Usage: --prepare-content [--source <disc-or-folder>] --destination <managed-folder>\n"
+           "       --prepare-content --per-console [--source-360 <copy> | --source-ps3 <copy>]"
+           " --destination <managed-folder>\n";
     return 2;
   }
+  if (per_console) return PreparePerConsole(console, source, destination, out, err);
   const std::string error = PrepareContent(source, destination, out);
   if (!error.empty()) { err << OneLine(error) << std::endl; return 1; }
   return 0;
