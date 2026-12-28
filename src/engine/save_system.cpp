@@ -700,18 +700,20 @@ REX_HOOK_RAW(sub_82241190) {
       eternalsonata::GuestReadable(eternalsonata::kAtSavePointAddr) &&
       eternalsonata::ReadGuestByte(eternalsonata::kAtSavePointAddr) == 0 &&
       eternalsonata::GuestReadable(eternalsonata::kSaveLocationAddr);
-  const uint32_t pre_loc =
-      forced_away ? eternalsonata::ReadGuestU32(eternalsonata::kSaveLocationAddr) : 0;
+  // A loaded save brings its own location back, Game Clear or another slot's
+  // reserved id included. Clear it, so only a save.started handler can set one.
+  if (forced_away) {
+    eternalsonata::WriteGuestU32(eternalsonata::kSaveLocationAddr, 0);
+  }
 
   eternalsonata::OnSaveStarted(static_cast<int>(slot));
 
   // When saving away from a save point (with the gate forced), sub_82241190
   // would zero kSaveLocationAddr because kAtSavePointAddr is 0. If a mod set a
   // custom location label or a non-zero location id, temporarily assert
-  // kAtSavePointAddr for this call so the slot header preserves it, then
-  // restore guest memory immediately after.
-  bool restore_at_save = false;
-  bool restore_loc = false;
+  // kAtSavePointAddr for this call so the slot header preserves it. Both go
+  // back to 0 afterwards, as the original leaves them.
+  bool location_forced = false;
   std::string pending_label;
   {
     std::lock_guard<std::mutex> lock(eternalsonata::g_mutex);
@@ -723,25 +725,21 @@ REX_HOOK_RAW(sub_82241190) {
       eternalsonata::WriteGuestU32(eternalsonata::kSaveLocationAddr,
                                    eternalsonata::kCustomLocationIdBase + slot);
       eternalsonata::WriteGuestByte(eternalsonata::kAtSavePointAddr, 1);
-      restore_at_save = true;
-      restore_loc = true;
+      location_forced = true;
       std::lock_guard<std::mutex> lock(eternalsonata::g_mutex);
       eternalsonata::g_inflight_location_name = std::move(pending_label);
     } else if (eternalsonata::ReadGuestU32(eternalsonata::kSaveLocationAddr) != 0) {
       eternalsonata::WriteGuestByte(eternalsonata::kAtSavePointAddr, 1);
-      restore_at_save = true;
-      restore_loc = true;
+      location_forced = true;
     }
   }
 
   eternalsonata::CaptureSaveRecord();
   __imp__sub_82241190(ctx, base);
 
-  if (restore_at_save) {
+  if (location_forced) {
     eternalsonata::WriteGuestByte(eternalsonata::kAtSavePointAddr, 0);
-  }
-  if (restore_loc) {
-    eternalsonata::WriteGuestU32(eternalsonata::kSaveLocationAddr, pre_loc);
+    eternalsonata::WriteGuestU32(eternalsonata::kSaveLocationAddr, 0);
   }
 
   if (!(ctx.r3.u32 & 0xFF)) {
