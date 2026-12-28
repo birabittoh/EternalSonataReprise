@@ -42,6 +42,8 @@
 #include "native_renderer_pipeline.h"
 #include "native_renderer_plume_internal.h"
 #include "native_renderer_profile.h"
+#include "present_pacing.h"
+#include "timed_present.h"
 
 REXCVAR_DECLARE(bool, native_deferred_recording);
 REXCVAR_DECLARE(bool, native_upload_pages);
@@ -245,6 +247,9 @@ uint32_t g_slot = 0;
 std::atomic<uint64_t> g_retired_frame{~0ull};
 
 PlumeBackend g_backend;
+#ifdef _WIN32
+TimedPresent g_timed_present;
+#endif
 std::atomic<bool> g_ready{false};
 
 // Set from the UI thread when the window resizes, consumed by the next present
@@ -305,6 +310,25 @@ uint64_t g_present_failures = 0;
 uint64_t g_resize_failures = 0;
 
 void OwePresentWait() { g_present_debt = std::min(g_present_debt + 1, kMaxFrameLatency); }
+
+void NoteFailedPresent() {
+  OwePresentWait();
+  if (++g_present_failures == 1) {
+    REXLOG_WARN(
+        "native_renderer: Plume present failed, 0x{:08X} (device removed reason 0x{:08X}); the "
+        "swap chain may be out of date",
+        uint32_t(g_backend.swap_chain->getLastError()),
+        uint32_t(g_backend.swap_chain->getDeviceRemovedReason()));
+  }
+  g_resize_pending.store(true, std::memory_order_release);
+}
+
+void FinishPendingPresent() {
+#ifdef _WIN32
+  if (!g_timed_present.Drain())
+    NoteFailedPresent();
+#endif
+}
 
 // Whether the frame's command list is currently open. The guest opens it at its
 // first render call of the frame and the present closes it; see
@@ -909,6 +933,7 @@ bool PlumeFlushGuestWork() {
 void PlumePresentFrame() {
   if (!g_ready.load(std::memory_order_acquire))
     return;
+  FinishPendingPresent();
   ProfileZone present_zone(kPhasePresent);
   MaybeSavePipelineCache();
 
@@ -1062,19 +1087,20 @@ void PlumePresentFrame() {
   g_backend.queue->executeCommandLists(&submit, 1, &wait, 1, &signal, 1, submitting.fence.get());
   submitting.submitted = true;
   submitting.frame_index = recording_frame;
-  // A failed Present does not top the frame latency semaphore back up either, so
-  // it owes the same debt an early return does.
-  if (!g_backend.swap_chain->present(image, &signal, 1)) {
-    OwePresentWait();
-    if (++g_present_failures == 1) {
-      REXLOG_WARN(
-          "native_renderer: Plume present failed, 0x{:08X} (device removed reason 0x{:08X}); the "
-          "swap chain may be out of date",
-          uint32_t(g_backend.swap_chain->getLastError()),
-          uint32_t(g_backend.swap_chain->getDeviceRemovedReason()));
-    }
-    g_resize_pending.store(true, std::memory_order_release);
+
+  bool queued = false;
+#ifdef _WIN32
+  const auto target = ScopedPresentTarget::Take();
+  if (target != ScopedPresentTarget::Time{} && g_backend.api_name == "D3D12" &&
+      target > TimedPresent::Clock::now()) {
+    auto* swap = g_backend.swap_chain.get();
+    queued = g_timed_present.Schedule(target, [swap, image, signal]() mutable {
+      return swap->present(image, &signal, 1);
+    });
   }
+#endif
+  if (!queued && !g_backend.swap_chain->present(image, &signal, 1))
+    NoteFailedPresent();
 #if defined(__ANDROID__)
   // A few seconds of real frames, so a driver that dies compiling the first
   // pipelines still gets the picker on the next launch.
@@ -1113,6 +1139,7 @@ void PlumePresentFrame() {
 void PlumePresentOverlayOnly() {
   if (!g_ready.load(std::memory_order_acquire) || g_recording)
     return;
+  FinishPendingPresent();
 
   if (g_surface_lost.exchange(false, std::memory_order_acq_rel))
     ReleaseSwapChain();
@@ -1189,6 +1216,10 @@ void PlumeNotifyResize(uint32_t pixel_width, uint32_t pixel_height) {
 
 void ShutdownPlumeBackend() {
   g_ready.store(false, std::memory_order_release);
+  FinishPendingPresent();
+#ifdef _WIN32
+  g_timed_present.Stop();
+#endif
 
   // Order matters: the queue has to be idle before anything it referenced is
   // destroyed, and the swap chain has to go before the queue that made it.

@@ -33,12 +33,15 @@
 #include "guest_main_thread.h"
 #include "guest_profiler.h"
 #include "native_renderer_profile.h"
+#include "present_pacing.h"
 #include "touch_input_driver.h"
 
 // frame_rate cvar: "30" / "60" / "adaptive" / "unlocked". Defined (and
 // persisted) in settings.cpp; declared here so the frame-driver hook can read it
 // cheaply.
 REXCVAR_DECLARE(std::string, frame_rate);
+REXCVAR_DEFINE_BOOL(native_present_pacing, false, "Eternal Sonata",
+                    "Pace fixed 60 FPS D3D12 presents with or without VSync. May add input latency.");
 REXCVAR_DECLARE(std::string, fast_forward_button);
 REXCVAR_DECLARE(double, fast_forward_max_speed);
 REXCVAR_DECLARE(bool, frame_debug);
@@ -559,7 +562,7 @@ bool TurboHeld() {
 // deadline, so the achieved rate matches the rate declared to the sim above.
 // Sleeps to ~1.5 ms short of the deadline (Windows timer granularity is coarse
 // and nothing in the SDK raises it), then spins for the remainder.
-void LimitFrame(double fps) {
+std::chrono::steady_clock::time_point LimitFrame(double fps) {
   using clock = std::chrono::steady_clock;
   static clock::time_point next_deadline{};
   static clock::time_point wait_end{};
@@ -582,7 +585,7 @@ void LimitFrame(double fps) {
   if (fps <= 0.0) {
     next_deadline = {};  // Fast-forward: drop any stale deadline.
     g_frame_measured = false;
-    return;
+    return {};
   }
 
   const auto period =
@@ -595,7 +598,7 @@ void LimitFrame(double fps) {
   if (next_deadline == clock::time_point{} || now > next_deadline + period * 4) {
     next_deadline = now + period;
     g_frame_measured = false;
-    return;
+    return next_deadline;
   }
 
   {
@@ -626,6 +629,7 @@ void LimitFrame(double fps) {
   if (next_deadline <= after) {
     next_deadline = after + period;
   }
+  return next_deadline;
 }
 
 // ---------------------------------------------------------------------------
@@ -1622,8 +1626,16 @@ REX_HOOK_RAW(sub_8210AAD8) {
   // The guest's own present, timed so the profiler can separate it from
   // everything the guest did before reaching here. Both halves are guest CPU
   // work; the split only says which half to go looking in.
+  using Target = eternalsonata::ScopedPresentTarget;
+  static thread_local Target::Time next_swap{};
+  const bool pace = REXCVAR_GET(native_present_pacing) && !turbo && fps == 60 &&
+                    REXCVAR_GET(frame_rate) == "60";
   const auto present_start = std::chrono::steady_clock::now();
-  __imp__sub_8210AAD8(ctx, base);
+  {
+    Target target(pace ? next_swap : Target::Time{});
+    __imp__sub_8210AAD8(ctx, base);
+  }
+  next_swap = {};
   eternalsonata::GuestProfilerNotePresent(uint64_t(
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
                                                            present_start)
@@ -1651,7 +1663,12 @@ REX_HOOK_RAW(sub_8210AAD8) {
     LimitFrame(max_speed > 0.0 ? (fps ? fps : g_guest_rate) * max_speed : 0.0);
     g_frame_measured = false;  // Turbo frames say nothing about the normal rate.
   } else {
-    LimitFrame(fps ? double(fps) : kWallCeilingFps);
+    const auto end = LimitFrame(fps ? double(fps) : kWallCeilingFps);
+    // The deadline belongs to the next tick. A short offset gives the GPU
+    // time to finish while the following simulation step begins. It changes
+    // only the D3D12 swap. A late submission can present immediately.
+    if (pace)
+      next_swap = end + std::chrono::microseconds(4000);
   }
   if (wall) {
     WallClockTick(base);
