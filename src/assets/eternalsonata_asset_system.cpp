@@ -177,6 +177,13 @@ struct State {
   // Clips a converted game directory ships as PCM (src/installer/ps3_audio.cpp), keyed
   // on the tag its banks already carry; loaded on first play.
   std::map<std::array<uint8_t, 16>, AudioPatch> game_pcm;
+  // Start samples of the tagged clips submitted but not yet decoding, oldest
+  // first: the game can start one clip several times in the same tick.
+  struct PcmStart {
+    uint32_t sample;
+    std::chrono::steady_clock::time_point submitted;
+  };
+  std::map<std::array<uint8_t, 16>, std::deque<PcmStart>> pcm_starts;
   // The texture chunks mods replaced, by pixel hash: container and ordinal.
   // Built on first ask, with the shipped pixels of those asked about.
   std::optional<std::map<size_t, std::pair<std::string, size_t>>> mod_textures;
@@ -2123,6 +2130,8 @@ void QueuePcmLoad(const std::array<uint8_t, 16>& key) {
   loader.wake.notify_one();
 }
 
+constexpr uint64_t kPcmStartPending = uint64_t(1) << 63;
+
 bool SupplyReplacementPcm(void*, const uint8_t tag[16], uint64_t* cursor, int sample_rate,
                           uint32_t channels, int16_t* output, uint32_t frames, bool* finished) {
   State& s = state();
@@ -2140,6 +2149,15 @@ bool SupplyReplacementPcm(void*, const uint8_t tag[16], uint64_t* cursor, int sa
     return false;
   }
   AudioPatch& patch = *found->second;
+  // The start is taken on the first call, and kept in guest samples until the
+  // clip is loaded and its own rate is known.
+  if (*cursor == 0) {
+    auto starts = s.pcm_starts.find(key);
+    if (starts != s.pcm_starts.end() && !starts->second.empty()) {
+      *cursor = kPcmStartPending | starts->second.front().sample;
+      starts->second.pop_front();
+    }
+  }
   // Silence, with the cursor held, until the loader has the clip.
   if (patch.samples.empty()) {
     QueuePcmLoad(key);
@@ -2147,13 +2165,15 @@ bool SupplyReplacementPcm(void*, const uint8_t tag[16], uint64_t* cursor, int sa
     *finished = false;
     return true;
   }
-  if (*cursor == 0)
+  if (*cursor == 0 || *cursor & kPcmStartPending)
     REXLOG_DEBUG("assets: PCM clip {} starts ({} Hz, {} ch out)", patch.host_file.filename().string(),
                  sample_rate, channels);
   if (!patch.frame_count || !patch.channels || !patch.sample_rate || sample_rate <= 0)
     return false;
 
   const uint64_t step = (uint64_t(patch.sample_rate) << 32) / uint32_t(sample_rate);
+  if (*cursor & kPcmStartPending)
+    *cursor = (*cursor & ~kPcmStartPending) * step;
   const uint64_t loop_begin = uint64_t(patch.loop_start) << 32;
   const uint64_t loop_end = uint64_t(std::min(patch.loop_end, patch.frame_count)) << 32;
   const uint64_t end = uint64_t(patch.frame_count) << 32;
@@ -2192,6 +2212,21 @@ bool SupplyReplacementPcm(void*, const uint8_t tag[16], uint64_t* cursor, int sa
 }
 
 }  // namespace
+
+void SetPcmClipStart(std::span<const uint8_t> buffer, uint32_t sample) {
+  std::array<uint8_t, 16> key;
+  if (buffer.size() < key.size() || std::memcmp(buffer.data(), "RXPcmSub", 8) != 0)
+    return;
+  std::memcpy(key.data(), buffer.data(), key.size());
+  State& s = state();
+  std::lock_guard<std::recursive_mutex> lock(s.mutex);
+  auto& starts = s.pcm_starts[key];
+  // A clip stopped before it decoded leaves its start behind.
+  const auto now = std::chrono::steady_clock::now();
+  while (!starts.empty() && now - starts.front().submitted > std::chrono::seconds(1))
+    starts.pop_front();
+  starts.push_back({sample, now});
+}
 
 std::filesystem::path PatchedAssetFile(const std::string& guest_path) {
   State& s = state();

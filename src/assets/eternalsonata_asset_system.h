@@ -81,6 +81,10 @@ bool JapaneseTitleServed();
 // BindAssetSystem has run; true before that, and when the probe cannot be read.
 bool BtxLanguageAvailable(const char* fourcc, bool count_mods = true);
 
+// Queues the start sample of a PCM replaced clip about to play. `buffer` is the
+// audio the guest submits; one without a replacement tag is ignored.
+void SetPcmClipStart(std::span<const uint8_t> buffer, uint32_t sample);
+
 // The patched copy of a container when mods changed it, else empty.
 std::filesystem::path PatchedAssetFile(const std::string& guest_path);
 

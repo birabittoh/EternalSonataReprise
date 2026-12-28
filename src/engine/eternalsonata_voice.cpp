@@ -6,6 +6,7 @@
 
 #include <rex/hook.h>
 
+#include "eternalsonata_asset_system.h"
 #include "guest_main_thread.h"
 #include "room_presence.h"
 #include "settings.h"
@@ -231,3 +232,23 @@ void RequestVoiceBankReload() {
 }
 
 }  // namespace eternalsonata
+
+// ---------------------------------------------------------------------------
+// Resuming a paused clip
+// ---------------------------------------------------------------------------
+//
+// Unpausing starts every clip again at the time it had reached
+// (sub_821414E8), passed as the start sample of the XAudio packet: buffer at
+// +0, size at +4, start at +20. XAudio turns that into an XMA frame offset,
+// which means nothing in the stub of a PCM replaced clip, so the host is told.
+REX_EXTERN(__imp__sub_822A63F8);
+
+REX_HOOK_RAW(sub_822A63F8) {
+  const u32 packet = ctx.r4.u32;
+  const u32 buffer = REX_LOAD_U32(packet);
+  if (buffer) {
+    eternalsonata::SetPcmClipStart({REX_RAW_ADDR(buffer), REX_LOAD_U32(packet + 4)},
+                                   REX_LOAD_U32(packet + 20));
+  }
+  __imp__sub_822A63F8(ctx, base);
+}
