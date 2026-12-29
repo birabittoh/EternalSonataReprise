@@ -17,6 +17,9 @@ void NotifyOverworldDialogue(uint32_t window, const char* text);
 void NotifyOverworldBattleStarted(uint32_t encounter, uint32_t music,
                                   uint32_t rule, uint32_t target);
 
+// Whether a field object's model (its +16) is one of the bosses'.
+bool IsBossModel(uint32_t model);
+
 // Active camera control shared with the cutscene API. Status codes are the
 // overworld ABI's. A cutscene request is honoured only while an event runs
 // and is dropped when it ends; the target transform survives shot changes.

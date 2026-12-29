@@ -313,7 +313,8 @@ constexpr std::array kBasicCvarNames = {
     "enemy_gold_multiplier", "photo_price_multiplier", "photo_price_algorithm",
     "progression_curves",
     "enemy_hp_multiplier",
-    "enemy_damage_multiplier", "auto_parry", "party_level_select", "ui_scale",
+    "enemy_damage_multiplier", "auto_parry", "encounter_suppression",
+    "party_level_select", "ui_scale",
     "right_trigger_behavior", "special_hold_time", "ranged_special_buffer",
     "battle_intro_overview_time", "battle_start_positions",
     "party_tactical_time_multiplier", "party_action_time_multiplier",
@@ -883,6 +884,7 @@ class CuratedSettingsDialog : public rex::ui::ImGuiDialog {
         DrawMultiplierRow("enemy_action_time_multiplier",
                           std::span(kActionTimeSteps).first(kActionTimeSteps.size() - 1));
         DrawCvarRow("auto_parry");
+        DrawEncounterSuppressionRow();
         DrawPartyLevelRow();
         ImGui::EndTabItem();
       }
@@ -1734,6 +1736,13 @@ class CuratedSettingsDialog : public rex::ui::ImGuiDialog {
     const RadioOption options[] = {
         {"disabled", T("glyphs_disabled")}, {"xbox", "Xbox 360"}, {"ps3", "PS3"}};
     DrawRadioRow("override_button_glyphs", options);
+  }
+
+  void DrawEncounterSuppressionRow() {
+    const RadioOption options[] = {{"off", T("value_off")},
+                                   {"chase", T("encounter_chase")},
+                                   {"all", T("encounter_all")}};
+    DrawRadioRow("encounter_suppression", options);
   }
 
   void DrawPartyLevelRow() {

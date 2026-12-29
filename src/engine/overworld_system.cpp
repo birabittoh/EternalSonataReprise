@@ -651,6 +651,11 @@ void NotifyOverworldBattleStarted(uint32_t encounter, uint32_t music,
   Publish(ETERNALSONATA_OVERWORLD_EVENT_BATTLE_STARTED, event, encounter);
 }
 
+bool IsBossModel(uint32_t model) {
+  char name[16];
+  return ModelName(model, name) && std::strncmp(name, "bos", 3) == 0;
+}
+
 int ReadActiveCamera(EternalSonataFieldCamera* out) {
   if (!out) {
     return ETERNALSONATA_OVERWORLD_ERR_INVALID_ARGUMENT;
