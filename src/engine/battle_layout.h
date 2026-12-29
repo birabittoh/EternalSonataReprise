@@ -531,6 +531,11 @@ inline constexpr bool FsmStateIsInBattle(uint32_t state) {
   return state >= kFsmStateSetup && state <= kFsmStateTeardown;
 }
 
+// True while turns are being played, i.e. after the intro and before the outcome.
+inline constexpr bool FsmStateIsInTurnLoop(uint32_t state) {
+  return state >= kFsmStateTurnSetup && state <= kFsmStateTurnEnd;
+}
+
 // True once the battle is decided and the wrap-up chain has started.
 inline constexpr bool FsmStateIsEndingBattle(uint32_t state) {
   return state >= kFsmStateEndOfBattle && state <= kFsmStateTeardown;
@@ -607,6 +612,10 @@ inline constexpr uint32_t IntroObject() { return kManager + kIntroObjectOffset; 
 // enemy; sub_821980D0 substitutes 2 when nothing is acting.
 inline constexpr uint32_t kActorHolderOffset = 533120u;
 inline constexpr uint32_t kActorDescriptorOffset = 196u;
+// The descriptor is one entry of the turn order list in the same object: a u8
+// count at +0, then the entries, each starting with its {kind, slot} pair.
+inline constexpr uint32_t kTurnEntriesOffset = 4u;
+inline constexpr uint32_t kTurnEntryStride = 24u;
 inline constexpr uint32_t kActorKindParty = 0u;
 inline constexpr uint32_t kActorKindEnemy = 1u;
 
@@ -621,7 +630,24 @@ inline constexpr uint32_t kActorKindEnemy = 1u;
 // qword; on big-endian that high dword is the first four bytes, i.e. kind.)
 // So killing every enemy during an enemy's turn wedges the battle: the acting
 // enemy can no longer finish, the actor never flips back to a party member,
-// and the victory branch is never evaluated. Wait for kind 0.
+// and the victory branch is never evaluated. Point the actor at a party member
+// first.
+//
+// Once the predicate agrees, sub_821AB1A0 adds the frame time to this float
+// (1/300 s units) and only ends the battle at 300, or 600 in story battles.
+inline constexpr uint32_t kOutcomeDelayOffset = 0x83244u;
+inline constexpr float kOutcomeDelayMax = 600.0f;
+
+// The battle camera object, and the frames state 8 gives it to reach the actor.
+inline constexpr uint32_t kCameraPtrOffset = 0x82284u;
+inline constexpr uint32_t kTurnCameraFrames = 200u;
+
+// Two queues of hits waiting to land, wiped by state 6. A free hit has id -1.
+inline constexpr uint32_t kHitQueueAPtrOffset = 0x822A0u;
+inline constexpr uint32_t kHitQueueBPtrOffset = 0x822A4u;
+inline constexpr uint32_t kHitQueueCount = 16u;
+inline constexpr uint32_t kHitStride = 0x53Cu;
+inline constexpr uint32_t kHitIdOffset = 0x530u;
 
 // Per-unit FSM object pointers indexed by slot, stride 4, state at object+4.
 // sub_821AA6D8 indexes these as 4 * (slot + 133261) and 4 * (slot + 133264).

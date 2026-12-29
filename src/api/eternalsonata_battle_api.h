@@ -28,8 +28,7 @@
 // Threading. Every entry point here is safe to call from any thread, including
 // the ImGui draw thread. The readers answer from guest memory immediately, so
 // a UI can call them every frame. EternalSonataWinBattle queues its work onto
-// the guest main thread and returns ETERNALSONATA_BATTLE_QUEUED; see its own
-// comment for why it may then sit queued for several frames.
+// the guest main thread and returns ETERNALSONATA_BATTLE_QUEUED.
 
 #pragma once
 
@@ -290,11 +289,10 @@ typedef struct EternalSonataBattleState {
   int32_t enemy_count;  // live enemy units
   int32_t actor_kind;   // ETERNALSONATA_BATTLE_ACTOR_*
   int32_t actor_slot;   // the acting unit's slot on its own side
-  // 1 when a forced win would take effect on this frame. The game only checks
-  // whether the enemies are dead while a party member holds the turn and no
-  // action is mid-resolution, so this is 0 for most of an enemy's turn. A
-  // queued EternalSonataWinBattle waits for this by itself; the flag is here
-  // so a UI can say why nothing has happened yet.
+  // 1 when a forced win would take effect at once: turns are being played, by
+  // either side, and a party member is still standing. 0 during the setup and
+  // the intro, which a queued EternalSonataWinBattle gets past by itself, and
+  // once the battle is decided.
   int32_t can_win_now;
   // The two per-turn timers. Both come from one per-actor object the
   // game refreshes each turn; see battle_layout.h "Turn timers" for the full
@@ -453,20 +451,16 @@ typedef const char* (*EternalSonataGetBattleEnemyNameFn)(int slot);
 // negative error.
 typedef int (*EternalSonataCanWinBattleNowFn)(void);
 
-// Ends the current battle in the player's favour: takes every live enemy's
-// health to zero and lets the game's own win detection run its normal victory,
-// rewards and field transition.
+// Ends the current battle in the player's favour right away, whoever holds the
+// turn: interrupts any action in progress, takes every live enemy's health to
+// zero and runs the game's normal victory, rewards and field transition.
 //
 // Returns ETERNALSONATA_BATTLE_QUEUED when accepted, or
-// ETERNALSONATA_BATTLE_ERR_UNAVAILABLE if no battle is in progress. Queued
-// means queued: the write is held back until a frame where a party member
-// holds the turn and no action is resolving, because the game's own
-// battle-over predicate only looks at the enemies' health on such a frame, and
-// killing them while an enemy is acting wedges the battle instead of ending it
-// (see src/battle_system.cpp). Pressing this during an enemy's turn is
-// therefore safe; it simply takes effect once the turn comes back round. The
-// request is dropped if that never happens within about fifteen seconds, or if
-// the battle ends on its own first. Poll EternalSonataIsBattleActive to
+// ETERNALSONATA_BATTLE_ERR_UNAVAILABLE if no battle is in progress. It takes
+// effect on the next guest frame while turns are being played. During the
+// battle's setup it waits for the first turn, and it cuts the intro short. The
+// request is dropped if the battle is already decided, the party is escaping
+// or nobody in the party is standing. Poll EternalSonataIsBattleActive to
 // observe the result.
 typedef int (*EternalSonataWinBattleFn)(void);
 
@@ -526,7 +520,7 @@ typedef int (*EternalSonataSetBattlePartyHpFn)(int slot, int32_t hp);
 // takes effect immediately, EXCEPT for driving an enemy to 0 HP during that
 // same enemy's own turn: the battle-over predicate only scans enemy health on
 // a frame where a party member holds the turn and no action is mid-resolution
-// (see EternalSonataWinBattle, which queues for exactly that reason). Zeroing
+// (EternalSonataWinBattle hands the turn over for exactly that reason). Zeroing
 // an enemy outside that window will not wedge the battle by itself as long as
 // at least one enemy is left alive or the acting enemy's own turn is allowed
 // to finish, but zeroing every live enemy this way reproduces the same hang

@@ -28,25 +28,14 @@
 // confirmed readers.
 //
 // ---------------------------------------------------------------------------
-// Why forcing a win waits for a party member's turn (2026-08-19)
+// How a win is forced from any turn
 //
-// Zeroing the enemies during an enemy's turn used to softlock the battle;
-// during the player's turn it always worked. The cause is that the game's own
-// battle-over predicate, sub_821B7450, is asymmetric in whose turn it is: it
-// only scans the enemies' HP when a *party member* is the acting unit. While
-// an enemy holds the turn it asks only whether the party has been wiped.
-//
-// So zeroing every enemy mid enemy turn wedges it: the acting enemy can no
-// longer finish, the actor never flips back to a party member, and the branch
-// that would notice the enemies are dead is never evaluated. A logged repro
-// confirmed it exactly, with the actor pinned at kind 1 and every enemy at
-// hp 0.000 for 600 straight frames while the FSM sat in states 12 and 13.
-//
-// The request is therefore queued and re-checked once per guest frame, and the
-// HP write only happens on a frame where a party member holds the turn and no
-// action is mid-resolution, which is precisely the state the player's turn was
-// already satisfying. That condition is also published as can_win_now so a UI
-// can explain the wait instead of looking hung.
+// The game's battle-over predicate, sub_821B7450, only looks at the enemies'
+// HP while a party member is the acting unit, so zeroing them during an
+// enemy's turn wedges the battle. ForceVictory therefore interrupts whatever
+// is in progress, hands the turn to a living party member, and leaves the FSM
+// on a state that polls sub_821AB1A0 with its end of battle delay already
+// elapsed. The next tick then takes the game's own victory path.
 // ---------------------------------------------------------------------------
 //
 // Threading: the exported entry points are called from mods, i.e. usually from
@@ -90,6 +79,14 @@ namespace {
 // See battle_layout.h "Battle intro" for the phase machine around it.
 REX_IMPORT(__imp__sub_821BB140, g_finish_battle_intro, u32(u32));
 
+// Used by ForceVictory: every living unit back to idle, the attack objects and
+// damage popups cleared, a unit marked as the acting one, and the camera swung
+// onto the acting unit (camera, frames, 0, 0, 0, always use the turn's actor).
+REX_IMPORT(__imp__sub_821A9508, g_return_units_to_idle, u32(u32));
+REX_IMPORT(__imp__sub_821A9B20, g_clear_attack_objects, u32(u32));
+REX_IMPORT(__imp__sub_821AA320, g_open_actor_turn, u32(u32, u32));
+REX_IMPORT(__imp__sub_8219D568, g_aim_camera_at_actor, u32(u32, u32, u32, u32, u32, u32));
+
 // The game's BTX text lookup: (block, index) -> guest char*. Enemy names come
 // out of it exactly as sub_821ABE88 fetches them.
 REX_IMPORT(__imp__sub_8223B780, g_lookup_text, u32(u32, u32));
@@ -128,9 +125,8 @@ int g_last_action_strength = 0;
 int g_last_action_flags = 0;
 bool g_last_critical = false;
 
-// Give up rather than retry forever if the turn never comes back round, e.g.
-// because the player is wedged in something else. At 60fps this is ~15s, which
-// comfortably covers a long enemy action and its animation.
+// Give up rather than retry forever if the battle never reaches its turn loop.
+// At 60fps this is ~15s, which comfortably covers the setup and the intro.
 constexpr int kMaxDeferredFrames = 900;
 
 rex::memory::Memory* Mem() { return g_runtime ? g_runtime->memory() : nullptr; }
@@ -243,14 +239,43 @@ uint32_t UnitState(int kind, int slot) {
   return ReadGuest<uint32_t>(unit + battle::kUnitFsmStateOffset);
 }
 
-// True when sub_821B7450 would actually reach its "are all enemies dead" scan:
-// a party member has to hold the turn, and no action may be mid-resolution.
-bool CanWinNow() {
-  const Actor actor = CurrentActor();
-  if (actor.kind != ETERNALSONATA_BATTLE_ACTOR_PARTY) {
-    return false;
+// The turn order entry of a living party member, the current actor's if it is
+// one, or 0 when the whole party is down.
+uint32_t LivingPartyTurnEntry() {
+  const uint32_t holder = ReadGuest<uint32_t>(battle::kManager + battle::kActorHolderOffset);
+  if (holder == 0) {
+    return 0;
   }
-  return !battle::UnitIsResolvingAction(UnitState(actor.kind, actor.slot));
+  const auto is_living_party = [](uint32_t entry) {
+    const uint32_t slot = ReadGuestByte(entry + 4);
+    return ReadGuest<uint32_t>(entry) == battle::kActorKindParty &&
+           slot < static_cast<uint32_t>(PartyCount()) &&
+           ReadGuest<int32_t>(battle::PartyRecord(slot) + battle::kPartyHpCurOffset) > 0;
+  };
+  const uint32_t current = ReadGuest<uint32_t>(holder + battle::kActorDescriptorOffset);
+  if (current != 0 && is_living_party(current)) {
+    return current;
+  }
+  const uint32_t count = ReadGuestByte(holder);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t entry = holder + battle::kTurnEntriesOffset + battle::kTurnEntryStride * i;
+    if (is_living_party(entry)) {
+      return entry;
+    }
+  }
+  return 0;
+}
+
+bool IsEscaping() {
+  return ReadGuestByte(battle::kManager + battle::kOutcomeCodeOffset) ==
+         battle::kOutcomeCodeEscaped;
+}
+
+// True when a forced win would go through on the next battle tick.
+bool CanWinNow() {
+  return battle::FsmStateIsInTurnLoop(
+             ReadGuest<uint32_t>(battle::kManager + battle::kFsmStateOffset)) &&
+         !IsEscaping() && LivingPartyTurnEntry() != 0;
 }
 
 int32_t Clamp(int32_t value, int32_t lo, int32_t hi) {
@@ -461,23 +486,62 @@ bool CanSkipTurn() {
   return actor.kind != ETERNALSONATA_BATTLE_ACTOR_NONE;
 }
 
+// Drops the hits still queued by an interrupted attack, as turn setup (state 6)
+// does, so none of them lands during the victory.
+void ClearPendingHits() {
+  auto* memory = Mem();
+  for (const uint32_t offset : {battle::kHitQueueAPtrOffset, battle::kHitQueueBPtrOffset}) {
+    const uint32_t queue = ReadGuest<uint32_t>(battle::kManager + offset);
+    if (!memory || queue == 0) {
+      continue;
+    }
+    for (uint32_t i = 0; i < battle::kHitQueueCount; ++i) {
+      const uint32_t hit = queue + battle::kHitStride * i;
+      std::memset(memory->TranslateVirtual<uint8_t*>(hit), 0, battle::kHitStride);
+      WriteGuest32(hit + battle::kHitIdOffset, 0xFFFFFFFFu);
+    }
+  }
+}
+
+// Ends the battle as won from any point of the turn loop.
+void ForceVictory(uint32_t turn_entry) {
+  // Before the kill: the idle reset skips units at 0 HP.
+  g_return_units_to_idle(battle::kManager);
+  g_clear_attack_objects(battle::kManager);
+  ClearPendingHits();
+  KillAllEnemies();
+
+  const uint32_t holder = ReadGuest<uint32_t>(battle::kManager + battle::kActorHolderOffset);
+  WriteGuest32(holder + battle::kActorDescriptorOffset, turn_entry);
+  // The victory line is spoken by whoever is marked as acting.
+  g_open_actor_turn(battle::kManager, turn_entry);
+  if (const uint32_t camera =
+          ReadGuest<uint32_t>(battle::kManager + battle::kCameraPtrOffset)) {
+    g_aim_camera_at_actor(camera, battle::kTurnCameraFrames, 0, 0, 0, 1);
+  }
+
+  WriteGuest32(battle::kManager + battle::kOutcomeDelayOffset,
+               std::bit_cast<uint32_t>(battle::kOutcomeDelayMax));
+  WriteGuest32(battle::kManager + battle::kFsmStateOffset, battle::kFsmStateTurnEnd);
+}
+
 void WinBattleOnGuestThread(int frames_waited) {
   // The battle may have ended on its own while the request was pending.
-  if (!Available()) {
+  if (!Available() || FsmState() >= battle::kFsmStateOutcome) {
     return;
   }
-  if (!CanWinNow()) {
-    if (frames_waited < kMaxDeferredFrames) {
-      // If an enemy holds the turn, skip it so we get to a party turn faster
-      // rather than waiting for the enemy to finish naturally.
-      if (CanSkipTurn() && CurrentActor().kind == ETERNALSONATA_BATTLE_ACTOR_ENEMY) {
-        WriteGuest32(battle::kManager + battle::kFsmStateOffset, battle::kFsmStateTurnEnd);
-      }
-      PostToGuestMainThread([frames_waited] { WinBattleOnGuestThread(frames_waited + 1); });
+  if (battle::FsmStateIsInTurnLoop(FsmState())) {
+    if (CanWinNow()) {
+      ForceVictory(LivingPartyTurnEntry());
     }
     return;
   }
-  KillAllEnemies();
+  if (FsmState() == battle::kFsmStateIntro) {
+    g_finish_battle_intro(battle::IntroObject());
+  }
+  if (frames_waited < kMaxDeferredFrames) {
+    PostToGuestMainThread([frames_waited] { WinBattleOnGuestThread(frames_waited + 1); });
+  }
 }
 
 // The current actor's action-timer object, or 0 between turns / before one
