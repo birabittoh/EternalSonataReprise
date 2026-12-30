@@ -940,3 +940,17 @@ extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataGetSaveDirectory(char* out, in
   out[utf8.size()] = '\0';
   return static_cast<int>(utf8.size());
 }
+
+extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataSetSaveLocationName(const char* name) {
+  using namespace eternalsonata;
+  if (!Bound()) {
+    return ETERNALSONATA_SAVE_ERR_UNAVAILABLE;
+  }
+  std::string sanitized = SanitizeLocationLabel(name);
+  if (sanitized.size() > kCustomLocationMaxBytes) {
+    return ETERNALSONATA_SAVE_ERR_INVALID_ARGUMENT;
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_pending_location_name = std::move(sanitized);
+  return ETERNALSONATA_SAVE_OK;
+}
