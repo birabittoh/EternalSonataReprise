@@ -66,6 +66,8 @@
 #include "eternalsonata_save_api.h"
 #include "save_record.h"
 #include "save_system.h"
+#include "eternalsonata_asset_container.h"
+#include "settings.h"
 #include "cloud_saves.h"
 
 namespace eternalsonata {
@@ -136,6 +138,7 @@ std::string g_inflight_location_name;
 std::array<uint32_t, kSlotCount> g_custom_loc_guest_addr{};
 std::array<bool, kSlotCount> g_custom_loc_loaded{};
 std::array<std::string, kSlotCount> g_custom_loc_text{};
+std::array<uint32_t, kSlotCount> g_custom_loc_lang{};
 
 rex::memory::Memory* Mem() {
   return g_runtime ? g_runtime->memory() : nullptr;
@@ -195,6 +198,55 @@ void WriteGuestCString(uint32_t address, const std::string& text, uint32_t capac
     std::memcpy(host, text.data(), n);
   }
   host[n] = 0;
+}
+
+constexpr uint32_t kGuestLanguageIndexAddr = 0x8243D370u;
+constexpr uint32_t kUnknownLanguageId = 0xFFFFFFFFu;
+
+std::string SaveLocationSlug(std::string_view label) {
+  std::string slug;
+  slug.reserve(label.size());
+  bool prev_sep = true;
+  for (unsigned char ch : label) {
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+      slug.push_back(static_cast<char>((ch >= 'A' && ch <= 'Z') ? (ch - 'A' + 'a') : ch));
+      prev_sep = false;
+    } else if (!prev_sep) {
+      slug.push_back('_');
+      prev_sep = true;
+    }
+  }
+  while (!slug.empty() && slug.back() == '_') {
+    slug.pop_back();
+  }
+  return slug;
+}
+
+std::string ResolveGuestCustomLocation(std::string_view raw_label, uint32_t lang_id) {
+  if (raw_label.empty()) {
+    return {};
+  }
+  const std::string slug = SaveLocationSlug(raw_label);
+  if (!slug.empty()) {
+    if (const char* raw_loc = FindNativeString(lang_id, "save_location_raw." + slug);
+        raw_loc && *raw_loc) {
+      return std::string(raw_loc);
+    }
+    if (const char* localized = FindNativeString(lang_id, "save_location." + slug);
+        localized && *localized) {
+      static constexpr const char* kFourcc[7] = {"JPN ", "USA ", "GBR ", "FRA ",
+                                                 "ITA ", "DEU ", "ESP "};
+      const uint32_t guest_lang = ReadGuestU32(kGuestLanguageIndexAddr);
+      const char* fourcc = kFourcc[guest_lang < 7u ? guest_lang : 1u];
+      std::string encoded;
+      std::string error;
+      if (assets::TranscodeToGameEncoding(localized, fourcc, encoded, &error) &&
+          !encoded.empty()) {
+        return encoded;
+      }
+    }
+  }
+  return std::string(raw_label);
 }
 
 std::string SanitizeLocationLabel(const char* raw) {
@@ -321,9 +373,12 @@ void OnSaveFinished(bool succeeded, double reason) {
       std::lock_guard<std::mutex> lock(g_mutex);
       g_custom_loc_text[static_cast<size_t>(slot)] = saved_label;
       g_custom_loc_loaded[static_cast<size_t>(slot)] = true;
+      const uint32_t lang_id = UserLanguageId();
+      g_custom_loc_lang[static_cast<size_t>(slot)] = lang_id;
       const uint32_t addr = g_custom_loc_guest_addr[static_cast<size_t>(slot)];
       if (addr) {
-        WriteGuestCString(addr, saved_label, kCustomLocationCapacity);
+        WriteGuestCString(addr, ResolveGuestCustomLocation(saved_label, lang_id),
+                          kCustomLocationCapacity);
       }
     }
   }
@@ -555,6 +610,7 @@ void BindSaveSystem(rex::Runtime* runtime) {
   g_inflight_location_name.clear();
   g_custom_loc_guest_addr.fill(0);
   g_custom_loc_loaded.fill(false);
+  g_custom_loc_lang.fill(kUnknownLanguageId);
   for (auto& text : g_custom_loc_text) {
     text.clear();
   }
@@ -597,13 +653,20 @@ uint32_t CustomSaveLocationTextFor(uint32_t block, uint32_t sid) {
     g_custom_loc_text[idx] = std::move(disk_label);
     g_custom_loc_loaded[idx] = true;
   }
+  bool need_write = false;
   if (!g_custom_loc_guest_addr[idx]) {
     const uint32_t addr = memory->SystemHeapAlloc(kCustomLocationCapacity, 0x20);
     if (!addr) {
       return 0;
     }
     g_custom_loc_guest_addr[idx] = addr;
-    WriteGuestCString(addr, g_custom_loc_text[idx], kCustomLocationCapacity);
+    need_write = true;
+  }
+  const uint32_t lang_id = UserLanguageId();
+  if (need_write || g_custom_loc_lang[idx] != lang_id) {
+    const std::string text = ResolveGuestCustomLocation(g_custom_loc_text[idx], lang_id);
+    WriteGuestCString(g_custom_loc_guest_addr[idx], text, kCustomLocationCapacity);
+    g_custom_loc_lang[idx] = lang_id;
   }
   return g_custom_loc_guest_addr[idx];
 }
@@ -939,4 +1002,18 @@ extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataGetSaveDirectory(char* out, in
   std::memcpy(out, utf8.data(), utf8.size());
   out[utf8.size()] = '\0';
   return static_cast<int>(utf8.size());
+}
+
+extern "C" REX_MOD_PLUGIN_EXPORT int EternalSonataSetSaveLocationName(const char* name) {
+  using namespace eternalsonata;
+  if (!Bound()) {
+    return ETERNALSONATA_SAVE_ERR_UNAVAILABLE;
+  }
+  std::string sanitized = SanitizeLocationLabel(name);
+  if (sanitized.size() > kCustomLocationMaxBytes) {
+    return ETERNALSONATA_SAVE_ERR_INVALID_ARGUMENT;
+  }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_pending_location_name = std::move(sanitized);
+  return ETERNALSONATA_SAVE_OK;
 }

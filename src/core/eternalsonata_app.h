@@ -213,6 +213,26 @@ class EternalsonataApp : public rex::ReXApp {
       builder.BuildRanges(&intro_glyphs);
     }
     MergeJapaneseFont(atlas, 64.0f, intro_glyphs.Data);
+    // Fonts of mod languages, for glyphs the ones above lack. The ranges have
+    // to outlive the bake; merge into both the 64px launcher font and 16px
+    // overlay font so Saves and Mods screens render mod-language text.
+    static std::deque<ImVector<ImWchar>> mod_glyphs;
+    const auto& mod_fonts = eternalsonata::ModLanguageFonts();
+    if (mod_glyphs.empty() && !mod_fonts.empty()) {
+      for (const auto& font : mod_fonts) {
+        ImFontGlyphRangesBuilder builder;
+        builder.AddText(font.glyphs.c_str());
+        mod_glyphs.emplace_back();
+        builder.BuildRanges(&mod_glyphs.back());
+      }
+    }
+    for (size_t i = 0; i < mod_fonts.size() && i < mod_glyphs.size(); ++i) {
+      if (mod_glyphs[i].Size <= 1) continue;
+      ImFontConfig merge;
+      merge.MergeMode = true;
+      atlas->AddFontFromFileTTF(mod_fonts[i].path.string().c_str(), 64.0f, &merge,
+                                mod_glyphs[i].Data);
+    }
 
     ImFontConfig cfg;
     cfg.FontDataOwnedByAtlas = false;
@@ -223,18 +243,12 @@ class EternalsonataApp : public rex::ReXApp {
       MergeJapaneseFont(atlas, 16.0f, atlas->GetGlyphRangesJapanese());
     else
       MergeJapaneseFont(atlas, 16.0f, intro_glyphs.Data);
-    // Fonts of mod languages, for glyphs the ones above lack. The ranges have
-    // to outlive the bake.
-    static std::deque<ImVector<ImWchar>> mod_glyphs;
-    for (const auto& font : eternalsonata::ModLanguageFonts()) {
-      ImFontGlyphRangesBuilder builder;
-      builder.AddText(font.glyphs.c_str());
-      mod_glyphs.emplace_back();
-      builder.BuildRanges(&mod_glyphs.back());
+    for (size_t i = 0; i < mod_fonts.size() && i < mod_glyphs.size(); ++i) {
+      if (mod_glyphs[i].Size <= 1) continue;
       ImFontConfig merge;
       merge.MergeMode = true;
-      atlas->AddFontFromFileTTF(font.path.string().c_str(), 16.0f, &merge,
-                                mod_glyphs.back().Data);
+      atlas->AddFontFromFileTTF(mod_fonts[i].path.string().c_str(), 16.0f, &merge,
+                                mod_glyphs[i].Data);
     }
   }
 
