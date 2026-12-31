@@ -1698,6 +1698,14 @@ Things worth knowing before you use it:
   the host reserves id `240 + slot`, persists `save.location_name` in
   `reprise.txt`, and serves it to both the in-game Save/Load menu and the
   start screen's Saves page.
+  Translation mods can localize these labels through `[language.strings]` in
+  `assets.toml` without changing the stored `reprise.txt` value: set
+  `save_location.<slug>` (UTF-8, transcoded to the active BTX encoding) or
+  `save_location_raw.<slug>` (pre-encoded guest bytes for custom BTX fonts)
+  for the in-game Save/Load screen (e.g.
+  `save_location.path_to_tenuto_north_section`), and `save_location_ui.<slug>`,
+  `save_location_id_<n>`, and `save_chapter_id_<n>` (UTF-8) for the launcher
+  Saves screen.
 - **Play time is exposed in whole seconds.** `EternalSonataGetPlayTime`,
   `EternalSonataSetPlayTime`, and `EternalSonataAddPlayTime` convert the game's
   saved 300 Hz clock and clamp it at `99:59:59`, the status screen's maximum.

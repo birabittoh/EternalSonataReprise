@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace eternalsonata {
@@ -73,6 +74,7 @@ std::string FormatPlayTime(uint32_t seconds);
 
 // The load menu's text in the start screen's language; empty when unknown.
 std::string SaveLocationName(int location);
+std::string SaveCustomLocationName(std::string_view raw_label);
 std::string SaveChapterName(int chapter);
 
 // Every language's chapter and place names, for baking the start screen's glyphs.

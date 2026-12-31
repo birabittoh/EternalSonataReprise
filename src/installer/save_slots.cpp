@@ -1,4 +1,5 @@
 #include "save_slots.h"
+#include "settings.h"
 
 #include <algorithm>
 #include <cctype>
@@ -586,11 +587,86 @@ const char* SaveText(const SaveTextTable* tables, int index) {
 
 }  // namespace
 
+namespace {
+
+bool IsValidUtf8(std::string_view s) {
+  size_t i = 0;
+  while (i < s.size()) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80u) {
+      ++i;
+    } else if ((c & 0xE0u) == 0xC0u && i + 1 < s.size() &&
+               (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u) {
+      i += 2;
+    } else if ((c & 0xF0u) == 0xE0u && i + 2 < s.size() &&
+               (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
+               (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
+      i += 3;
+    } else if ((c & 0xF8u) == 0xF0u && i + 3 < s.size() &&
+               (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
+               (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
+               (static_cast<unsigned char>(s[i + 3]) & 0xC0u) == 0x80u) {
+      i += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string SaveLocationSlug(std::string_view label) {
+  std::string slug;
+  slug.reserve(label.size());
+  bool prev_sep = true;
+  for (unsigned char ch : label) {
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+      slug.push_back(static_cast<char>((ch >= 'A' && ch <= 'Z') ? (ch - 'A' + 'a') : ch));
+      prev_sep = false;
+    } else if (!prev_sep) {
+      slug.push_back('_');
+      prev_sep = true;
+    }
+  }
+  while (!slug.empty() && slug.back() == '_') {
+    slug.pop_back();
+  }
+  return slug;
+}
+
+const char* FindUtf8NativeString(std::string_view key) {
+  const char* s = FindNativeString(UserLanguageId(), key);
+  return (s && *s && IsValidUtf8(s)) ? s : nullptr;
+}
+
+}  // namespace
+
 std::string SaveLocationName(int location) {
+  if (const char* s = FindUtf8NativeString("save_location_id_" + std::to_string(location))) {
+    return s;
+  }
   return SaveText(kSaveLocations, location);
 }
 
+std::string SaveCustomLocationName(std::string_view raw_label) {
+  if (raw_label.empty()) {
+    return {};
+  }
+  const std::string slug = SaveLocationSlug(raw_label);
+  if (!slug.empty()) {
+    if (const char* s = FindUtf8NativeString("save_location_ui." + slug)) {
+      return s;
+    }
+    if (const char* s = FindUtf8NativeString("save_location." + slug)) {
+      return s;
+    }
+  }
+  return std::string(raw_label);
+}
+
 std::string SaveChapterName(int chapter) {
+  if (const char* s = FindUtf8NativeString("save_chapter_id_" + std::to_string(chapter))) {
+    return s;
+  }
   return SaveText(kSaveChapters, chapter);
 }
 
